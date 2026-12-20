@@ -1,0 +1,1070 @@
+import "./styles.css";
+import {
+  aggregateModelHeatmaps,
+  formatHitRatePercent,
+  formatTrendDeltaPoints,
+  type HeatmapCell,
+  type ModelHeatmap,
+  resolveInitialResolution,
+} from "./heatmap";
+import { MESSAGES, resolveInitialLocale } from "./i18n";
+import {
+  ALLOWED_RESOLUTIONS,
+  type CoarseRegion,
+  DEFAULT_RESOLUTION,
+  type Locale,
+  parseWeatherSnapshot,
+  type ResolutionMinutes,
+  type ViewState,
+  type WeatherSnapshot,
+  WINDOW_MINUTES,
+} from "./types";
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+const GITHUB_REPO_URL = "https://github.com/uyuris/embercline";
+
+interface PopoverContext {
+  readonly anchor: HTMLElement;
+  readonly region: CoarseRegion;
+  readonly cell: HeatmapCell;
+  readonly pinned: boolean;
+}
+
+function getCellIndexFromClientX(
+  track: HTMLElement,
+  clientX: number,
+  cellCount: number,
+): number {
+  const rect = track.getBoundingClientRect();
+  if (rect.width <= 0 || cellCount <= 0) {
+    return 0;
+  }
+  const ratio = (clientX - rect.left) / rect.width;
+  return Math.max(0, Math.min(cellCount - 1, Math.floor(ratio * cellCount)));
+}
+
+function appendNodes(parent: Node, ...nodes: readonly Node[]): void {
+  for (const node of nodes) {
+    parent.appendChild(node);
+  }
+}
+
+function createSvg(
+  viewBox: string,
+  className: string,
+  elements: readonly {
+    tag: "path" | "circle" | "rect" | "line" | "polyline";
+    attrs: Record<string, string>;
+  }[],
+  fillMode: "stroke" | "fill" = "stroke",
+): SVGSVGElement {
+  const svg = document.createElementNS(SVG_NS, "svg");
+  svg.setAttribute("viewBox", viewBox);
+  if (fillMode === "stroke") {
+    svg.setAttribute("fill", "none");
+    svg.setAttribute("stroke", "currentColor");
+    svg.setAttribute("stroke-width", "1.75");
+    svg.setAttribute("stroke-linecap", "round");
+    svg.setAttribute("stroke-linejoin", "round");
+  } else {
+    svg.setAttribute("fill", "currentColor");
+  }
+  svg.setAttribute("aria-hidden", "true");
+  svg.classList.add(className);
+
+  for (const item of elements) {
+    const el = document.createElementNS(SVG_NS, item.tag);
+    for (const [k, v] of Object.entries(item.attrs)) {
+      el.setAttribute(k, v);
+    }
+    svg.appendChild(el);
+  }
+  return svg;
+}
+
+function createBrandIcon(): SVGSVGElement {
+  return createSvg("0 0 24 24", "icon-brand", [
+    { tag: "circle", attrs: { cx: "12", cy: "12", r: "9" } },
+    { tag: "circle", attrs: { cx: "12", cy: "12", r: "4.5" } },
+    { tag: "path", attrs: { d: "M12 12L18.3 5.7" } },
+    {
+      tag: "circle",
+      attrs: { cx: "12", cy: "12", r: "1.3", fill: "currentColor" },
+    },
+  ]);
+}
+
+function createRefreshIcon(): SVGSVGElement {
+  return createSvg("0 0 24 24", "icon-svg", [
+    { tag: "path", attrs: { d: "M21 12a9 9 0 1 1-2.64-6.36" } },
+    { tag: "path", attrs: { d: "M21 3v6h-6" } },
+  ]);
+}
+
+function createGithubIcon(): SVGSVGElement {
+  return createSvg(
+    "0 0 24 24",
+    "icon-svg",
+    [
+      {
+        tag: "path",
+        attrs: {
+          d: "M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2z",
+        },
+      },
+    ],
+    "fill",
+  );
+}
+
+function createCopyIcon(): SVGSVGElement {
+  return createSvg("0 0 24 24", "icon-svg", [
+    {
+      tag: "rect",
+      attrs: { x: "9", y: "9", width: "13", height: "13", rx: "1" },
+    },
+    {
+      tag: "path",
+      attrs: { d: "M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1" },
+    },
+  ]);
+}
+
+function createCheckIcon(): SVGSVGElement {
+  return createSvg("0 0 24 24", "icon-svg", [
+    { tag: "path", attrs: { d: "M20 6L9 17l-5-5" } },
+  ]);
+}
+
+function createEmptyIcon(): SVGSVGElement {
+  return createSvg("0 0 24 24", "icon-state", [
+    { tag: "circle", attrs: { cx: "12", cy: "12", r: "9" } },
+    { tag: "path", attrs: { d: "M12 7v5l3 2" } },
+  ]);
+}
+
+function createErrorIcon(): SVGSVGElement {
+  return createSvg("0 0 24 24", "icon-state", [
+    {
+      tag: "path",
+      attrs: {
+        d: "M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z",
+      },
+    },
+    { tag: "line", attrs: { x1: "12", y1: "9", x2: "12", y2: "13" } },
+    { tag: "line", attrs: { x1: "12", y1: "17", x2: "12.01", y2: "17" } },
+  ]);
+}
+
+function buildWeatherUrl(): string {
+  const params = new URLSearchParams();
+  params.set("resolution", "1");
+  params.set("window", String(WINDOW_MINUTES));
+  return `/api/v1/weather?${params.toString()}`;
+}
+
+function buildOneLiner(): string {
+  const origin = window.location.origin;
+  return `curl -fsSL "${origin}/install.sh" | sh -s -- --url "${origin}"`;
+}
+
+function formatUtcHourMinute(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return "--:-- UTC";
+  }
+  const hh = String(date.getUTCHours()).padStart(2, "0");
+  const mm = String(date.getUTCMinutes()).padStart(2, "0");
+  return `${hh}:${mm} UTC`;
+}
+
+class EmberclineHeatmapApp {
+  private locale: Locale;
+  private resolution: ResolutionMinutes = DEFAULT_RESOLUTION;
+  private viewState: ViewState = { kind: "loading" };
+  private lastSnapshot: WeatherSnapshot | null = null;
+  private fetchController: AbortController | null = null;
+  private copyState: "idle" | "copied" | "error" = "idle";
+  private copyTimer: number | null = null;
+  private popoverCtx: PopoverContext | null = null;
+
+  private readonly root: HTMLElement;
+
+  // Header
+  private langGroupEl!: HTMLDivElement;
+  private langEnBtn!: HTMLButtonElement;
+  private langJaBtn!: HTMLButtonElement;
+  private refreshBtn!: HTMLButtonElement;
+  private githubLinkEl!: HTMLAnchorElement;
+  private premiseEl!: HTMLParagraphElement;
+
+  // Controls & legend bar
+  private resolutionLabelEl!: HTMLSpanElement;
+  private resolutionGroupEl!: HTMLDivElement;
+  private legendNoDataLabelEl!: HTMLSpanElement;
+  private totalSamplesEl!: HTMLSpanElement;
+  private timeEl!: HTMLSpanElement;
+
+  // Heatmap list
+  private modelsStackEl!: HTMLElement;
+
+  // Bottom section: CLI one-liner
+  private cliHeadingEl!: HTMLHeadingElement;
+  private oneLinerCodeEl!: HTMLElement;
+  private copyBtn!: HTMLButtonElement;
+  private copyFeedbackEl!: HTMLSpanElement;
+
+  // Shared popover
+  private popoverEl!: HTMLDivElement;
+  private popoverRangeEl!: HTMLSpanElement;
+  private popoverRegionEl!: HTMLSpanElement;
+  private popoverHitLabelEl!: HTMLSpanElement;
+  private popoverHitValEl!: HTMLSpanElement;
+  private popoverSamplesLabelEl!: HTMLSpanElement;
+  private popoverSamplesValEl!: HTMLSpanElement;
+  private popoverTrendLabelEl!: HTMLSpanElement;
+  private popoverTrendValEl!: HTMLSpanElement;
+
+  constructor(root: HTMLElement) {
+    this.root = root;
+    this.locale = resolveInitialLocale(window.location.search);
+    document.documentElement.lang = this.locale;
+
+    const resResult = resolveInitialResolution(window.location.search);
+    if (resResult.ok) {
+      this.resolution = resResult.value;
+    } else {
+      this.viewState = { kind: "error", detail: resResult.detail };
+    }
+
+    this.buildShell();
+    this.bindGlobalDismiss();
+    this.renderLocaleTexts();
+    this.renderResolutionControls();
+    this.renderViewState();
+
+    if (resResult.ok) {
+      void this.fetchWeather();
+    }
+  }
+
+  private buildShell(): void {
+    const shell = document.createElement("div");
+    shell.className = "shell";
+
+    // Header bar
+    const header = document.createElement("header");
+    header.className = "top-header";
+
+    const headerTop = document.createElement("div");
+    headerTop.className = "header-top";
+
+    const brand = document.createElement("div");
+    brand.className = "header-brand";
+    brand.appendChild(createBrandIcon());
+
+    const brandName = document.createElement("h1");
+    brandName.className = "brand-name";
+    brandName.textContent = "Embercline";
+    brand.appendChild(brandName);
+
+    const controls = document.createElement("div");
+    controls.className = "header-controls";
+
+    this.langGroupEl = document.createElement("div");
+    this.langGroupEl.className = "tab-group";
+    this.langGroupEl.setAttribute("role", "group");
+
+    this.langEnBtn = document.createElement("button");
+    this.langEnBtn.type = "button";
+    this.langEnBtn.className = "tab-btn";
+    this.langEnBtn.textContent = "EN";
+    this.langEnBtn.addEventListener("click", () => this.setLocale("en"));
+
+    this.langJaBtn = document.createElement("button");
+    this.langJaBtn.type = "button";
+    this.langJaBtn.className = "tab-btn";
+    this.langJaBtn.textContent = "JA";
+    this.langJaBtn.addEventListener("click", () => this.setLocale("ja"));
+
+    appendNodes(this.langGroupEl, this.langEnBtn, this.langJaBtn);
+
+    this.refreshBtn = document.createElement("button");
+    this.refreshBtn.type = "button";
+    this.refreshBtn.className = "icon-btn";
+    this.refreshBtn.appendChild(createRefreshIcon());
+    this.refreshBtn.addEventListener("click", () => {
+      void this.fetchWeather();
+    });
+
+    this.githubLinkEl = document.createElement("a");
+    this.githubLinkEl.className = "icon-btn";
+    this.githubLinkEl.href = GITHUB_REPO_URL;
+    this.githubLinkEl.target = "_blank";
+    this.githubLinkEl.rel = "noopener noreferrer";
+    this.githubLinkEl.appendChild(createGithubIcon());
+
+    appendNodes(controls, this.langGroupEl, this.refreshBtn, this.githubLinkEl);
+    appendNodes(headerTop, brand, controls);
+
+    this.premiseEl = document.createElement("p");
+    this.premiseEl.className = "premise-text";
+
+    appendNodes(header, headerTop, this.premiseEl);
+
+    // Controls + Legend + Meta bar
+    const toolbar = document.createElement("section");
+    toolbar.className = "toolbar";
+
+    const resolutionControl = document.createElement("div");
+    resolutionControl.className = "control-block";
+
+    this.resolutionLabelEl = document.createElement("span");
+    this.resolutionLabelEl.id = "resolution-label";
+    this.resolutionLabelEl.className = "control-label";
+
+    this.resolutionGroupEl = document.createElement("div");
+    this.resolutionGroupEl.className = "tab-group";
+    this.resolutionGroupEl.setAttribute("role", "group");
+    this.resolutionGroupEl.setAttribute("aria-labelledby", "resolution-label");
+
+    appendNodes(
+      resolutionControl,
+      this.resolutionLabelEl,
+      this.resolutionGroupEl,
+    );
+
+    const legend = document.createElement("div");
+    legend.className = "legend";
+
+    const legendMin = document.createElement("span");
+    legendMin.className = "legend-tick";
+    legendMin.textContent = "0%";
+
+    const legendBar = document.createElement("span");
+    legendBar.className = "legend-bar";
+    legendBar.setAttribute("aria-hidden", "true");
+
+    const legendMax = document.createElement("span");
+    legendMax.className = "legend-tick";
+    legendMax.textContent = "100%";
+
+    const legendNoDataWrap = document.createElement("span");
+    legendNoDataWrap.className = "legend-nodata";
+
+    const legendNoDataSwatch = document.createElement("span");
+    legendNoDataSwatch.className = "legend-nodata-swatch";
+    legendNoDataSwatch.setAttribute("aria-hidden", "true");
+
+    this.legendNoDataLabelEl = document.createElement("span");
+    this.legendNoDataLabelEl.className = "legend-tick";
+
+    appendNodes(legendNoDataWrap, legendNoDataSwatch, this.legendNoDataLabelEl);
+    appendNodes(legend, legendMin, legendBar, legendMax, legendNoDataWrap);
+
+    const meta = document.createElement("div");
+    meta.className = "meta-info";
+
+    this.totalSamplesEl = document.createElement("span");
+    this.totalSamplesEl.className = "meta-samples";
+
+    this.timeEl = document.createElement("span");
+    this.timeEl.className = "meta-time";
+    this.timeEl.textContent = "--:-- UTC";
+
+    appendNodes(meta, this.totalSamplesEl, this.timeEl);
+    appendNodes(toolbar, resolutionControl, legend, meta);
+
+    // Main content
+    const main = document.createElement("main");
+    main.className = "main-stack";
+
+    this.modelsStackEl = document.createElement("section");
+    this.modelsStackEl.className = "models-stack";
+
+    // Bottom: CLI one-liner (flat hairline section)
+    const cliSection = document.createElement("section");
+    cliSection.className = "cli-section";
+
+    this.cliHeadingEl = document.createElement("h2");
+    this.cliHeadingEl.className = "section-heading";
+
+    const commandRow = document.createElement("div");
+    commandRow.className = "command-row";
+
+    const pre = document.createElement("pre");
+    pre.className = "command-pre";
+    this.oneLinerCodeEl = document.createElement("code");
+    this.oneLinerCodeEl.textContent = buildOneLiner();
+    pre.appendChild(this.oneLinerCodeEl);
+
+    this.copyBtn = document.createElement("button");
+    this.copyBtn.type = "button";
+    this.copyBtn.className = "icon-btn copy-btn";
+    this.copyBtn.appendChild(createCopyIcon());
+    this.copyBtn.addEventListener("click", () => {
+      void this.copyOneLiner();
+    });
+
+    appendNodes(commandRow, pre, this.copyBtn);
+
+    this.copyFeedbackEl = document.createElement("span");
+    this.copyFeedbackEl.className = "copy-feedback";
+    this.copyFeedbackEl.setAttribute("aria-live", "polite");
+
+    appendNodes(cliSection, this.cliHeadingEl, commandRow, this.copyFeedbackEl);
+
+    appendNodes(main, this.modelsStackEl, cliSection);
+
+    // Shared cell detail popover
+    this.popoverEl = document.createElement("div");
+    this.popoverEl.className = "cell-popover";
+    this.popoverEl.setAttribute("role", "tooltip");
+    this.popoverEl.hidden = true;
+
+    const popHead = document.createElement("div");
+    popHead.className = "pop-head";
+    this.popoverRangeEl = document.createElement("span");
+    this.popoverRangeEl.className = "pop-range";
+    this.popoverRegionEl = document.createElement("span");
+    this.popoverRegionEl.className = "pop-region";
+    appendNodes(popHead, this.popoverRangeEl, this.popoverRegionEl);
+
+    const popGrid = document.createElement("div");
+    popGrid.className = "pop-grid";
+
+    const makePopRow = (): [
+      HTMLDivElement,
+      HTMLSpanElement,
+      HTMLSpanElement,
+    ] => {
+      const row = document.createElement("div");
+      row.className = "pop-row";
+      const label = document.createElement("span");
+      label.className = "pop-label";
+      const val = document.createElement("span");
+      val.className = "pop-val";
+      appendNodes(row, label, val);
+      return [row, label, val];
+    };
+
+    const [hitRow, hitLabel, hitVal] = makePopRow();
+    this.popoverHitLabelEl = hitLabel;
+    this.popoverHitValEl = hitVal;
+
+    const [samplesRow, samplesLabel, samplesVal] = makePopRow();
+    this.popoverSamplesLabelEl = samplesLabel;
+    this.popoverSamplesValEl = samplesVal;
+
+    const [trendRow, trendLabel, trendVal] = makePopRow();
+    this.popoverTrendLabelEl = trendLabel;
+    this.popoverTrendValEl = trendVal;
+
+    appendNodes(popGrid, hitRow, samplesRow, trendRow);
+    appendNodes(this.popoverEl, popHead, popGrid);
+
+    appendNodes(shell, header, toolbar, main);
+    this.root.replaceChildren(shell, this.popoverEl);
+  }
+
+  private bindGlobalDismiss(): void {
+    document.addEventListener("pointerdown", (event) => {
+      if (this.popoverCtx === null) {
+        return;
+      }
+      const target = event.target;
+      if (!(target instanceof Node)) {
+        this.hidePopover();
+        return;
+      }
+      if (
+        this.popoverEl.contains(target) ||
+        this.popoverCtx.anchor.contains(target) ||
+        (target instanceof Element && target.closest(".heat-track") !== null)
+      ) {
+        return;
+      }
+      this.hidePopover();
+    });
+
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && this.popoverCtx !== null) {
+        this.hidePopover();
+      }
+    });
+
+    window.addEventListener("resize", () => {
+      if (this.popoverCtx !== null) {
+        this.positionPopover(this.popoverCtx.anchor);
+      }
+    });
+  }
+
+  private syncQueryParam(key: "lang" | "res", value: string): void {
+    const url = new URL(window.location.href);
+    url.searchParams.set(key, value);
+    window.history.replaceState(null, "", url.toString());
+  }
+
+  private setLocale(next: Locale): void {
+    if (this.locale === next) {
+      return;
+    }
+    this.locale = next;
+    document.documentElement.lang = next;
+    this.syncQueryParam("lang", next);
+    this.hidePopover();
+    this.renderLocaleTexts();
+    this.renderResolutionControls();
+    this.renderViewState();
+  }
+
+  private setResolution(next: ResolutionMinutes): void {
+    if (this.resolution === next && this.viewState.kind !== "error") {
+      return;
+    }
+    this.resolution = next;
+    this.syncQueryParam("res", String(next));
+    this.hidePopover();
+    this.renderResolutionControls();
+    if (this.lastSnapshot !== null) {
+      this.viewState = { kind: "ready", snapshot: this.lastSnapshot };
+      this.renderViewState();
+      return;
+    }
+    void this.fetchWeather();
+  }
+
+  private renderLocaleTexts(): void {
+    const msg = MESSAGES[this.locale];
+
+    // ui-prose-exception: 1797508030962-53450efa
+    this.premiseEl.textContent = msg.premiseText;
+
+    this.langGroupEl.setAttribute("aria-label", msg.langSwitchAria);
+    this.langEnBtn.classList.toggle("is-active", this.locale === "en");
+    this.langEnBtn.setAttribute("aria-pressed", String(this.locale === "en"));
+    this.langJaBtn.classList.toggle("is-active", this.locale === "ja");
+    this.langJaBtn.setAttribute("aria-pressed", String(this.locale === "ja"));
+
+    this.refreshBtn.setAttribute("aria-label", msg.refreshAria);
+    this.githubLinkEl.setAttribute("aria-label", msg.githubAria);
+    this.resolutionLabelEl.textContent = msg.resolutionLabel;
+
+    this.legendNoDataLabelEl.textContent = msg.legendNoData;
+    this.cliHeadingEl.textContent = msg.cliHeading;
+    this.copyBtn.setAttribute(
+      "aria-label",
+      this.copyState === "copied" ? msg.copiedAria : msg.copyAria,
+    );
+
+    this.popoverHitLabelEl.textContent = msg.popoverHitRate;
+    this.popoverSamplesLabelEl.textContent = msg.popoverSamples;
+    this.popoverTrendLabelEl.textContent = msg.popoverTrend;
+  }
+
+  private renderResolutionControls(): void {
+    const msg = MESSAGES[this.locale];
+    this.resolutionGroupEl.replaceChildren();
+    for (const res of ALLOWED_RESOLUTIONS) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "tab-btn";
+      const active = this.resolution === res;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", String(active));
+      btn.textContent = msg.formatResolution(res);
+      btn.addEventListener("click", () => this.setResolution(res));
+      this.resolutionGroupEl.appendChild(btn);
+    }
+  }
+
+  private renderViewState(): void {
+    const msg = MESSAGES[this.locale];
+
+    if (this.viewState.kind === "loading") {
+      if (this.lastSnapshot === null) {
+        this.totalSamplesEl.textContent = "";
+        this.modelsStackEl.replaceChildren();
+        const panel = document.createElement("div");
+        panel.className = "state-panel state-loading";
+        panel.appendChild(createBrandIcon());
+        const label = document.createElement("p");
+        label.className = "state-label";
+        label.textContent = msg.loadingLabel;
+        panel.appendChild(label);
+        this.modelsStackEl.appendChild(panel);
+      }
+      return;
+    }
+
+    if (this.viewState.kind === "error") {
+      this.totalSamplesEl.textContent = "";
+      this.modelsStackEl.replaceChildren();
+      const panel = document.createElement("div");
+      panel.className = "state-panel state-error";
+      panel.appendChild(createErrorIcon());
+      const label = document.createElement("p");
+      label.className = "state-label";
+      label.textContent = `${msg.errorLabel}: ${this.viewState.detail}`;
+      panel.appendChild(label);
+      this.modelsStackEl.appendChild(panel);
+      return;
+    }
+
+    const snap = this.viewState.snapshot;
+    this.timeEl.textContent = formatUtcHourMinute(snap.generated_at);
+
+    const summary = aggregateModelHeatmaps(snap, this.resolution);
+    this.totalSamplesEl.textContent = msg.formatSampleCount(
+      summary.totalSamples,
+    );
+
+    this.modelsStackEl.replaceChildren();
+    if (summary.models.length === 0) {
+      const panel = document.createElement("div");
+      panel.className = "state-panel state-empty";
+      panel.appendChild(createEmptyIcon());
+      const label = document.createElement("p");
+      label.className = "state-label";
+      label.textContent = msg.emptyLabel;
+      panel.appendChild(label);
+      this.modelsStackEl.appendChild(panel);
+      return;
+    }
+
+    for (const model of summary.models) {
+      this.modelsStackEl.appendChild(this.createModelSection(model));
+    }
+  }
+
+  private createModelSection(model: ModelHeatmap): HTMLElement {
+    const msg = MESSAGES[this.locale];
+
+    const section = document.createElement("article");
+    section.className = "model-section";
+    section.dataset.model = model.model;
+
+    const head = document.createElement("div");
+    head.className = "model-head";
+
+    const nameEl = document.createElement("h2");
+    nameEl.className = "model-name";
+    nameEl.textContent = model.model;
+
+    const samplesEl = document.createElement("span");
+    samplesEl.className = "model-samples";
+    samplesEl.textContent = msg.formatSampleCount(model.totalSamples);
+
+    appendNodes(head, nameEl, samplesEl);
+
+    const grid = document.createElement("div");
+    grid.className = "heatmap-grid";
+    grid.setAttribute("role", "grid");
+    grid.setAttribute("aria-label", model.model);
+
+    const cellMatrix: HTMLDivElement[][] = [];
+    let activeRegionIdx = 0;
+    let activeCellIdx = 0;
+
+    const setRovingCell = (
+      nextRegionIdx: number,
+      nextCellIdx: number,
+    ): HTMLDivElement => {
+      const prevEl = cellMatrix[activeRegionIdx]?.[activeCellIdx];
+      if (prevEl) {
+        prevEl.tabIndex = -1;
+      }
+      activeRegionIdx = nextRegionIdx;
+      activeCellIdx = nextCellIdx;
+      const nextEl = cellMatrix[activeRegionIdx]?.[activeCellIdx];
+      if (!nextEl) {
+        throw new Error(
+          `Missing heatmap cell at (${activeRegionIdx}, ${activeCellIdx})`,
+        );
+      }
+      nextEl.tabIndex = 0;
+      return nextEl;
+    };
+
+    const moveFocus = (nextRegionIdx: number, nextCellIdx: number): void => {
+      const nextRegion = model.regions[nextRegionIdx];
+      const nextCell = nextRegion?.cells[nextCellIdx];
+      if (!nextRegion || !nextCell) {
+        return;
+      }
+      const nextEl = setRovingCell(nextRegionIdx, nextCellIdx);
+      nextEl.focus();
+      this.showPopover(nextEl, nextRegion.region, nextCell, false);
+    };
+
+    model.regions.forEach((regionData, regionIdx) => {
+      const row = document.createElement("div");
+      row.className = "region-row";
+      row.setAttribute("role", "row");
+      row.dataset.region = regionData.region;
+
+      const regionLabel = document.createElement("span");
+      regionLabel.className = "region-label";
+      regionLabel.setAttribute("role", "rowheader");
+      regionLabel.textContent = regionData.region;
+
+      const track = document.createElement("div");
+      track.className = "heat-track";
+      track.setAttribute("role", "presentation");
+      track.style.setProperty("--cell-count", String(model.slotCount));
+      track.dataset.resolution = String(model.resolutionMinutes);
+
+      const rowCells: HTMLDivElement[] = [];
+
+      regionData.cells.forEach((cell, cellIdx) => {
+        const cellEl = document.createElement("div");
+        cellEl.className = "heat-cell";
+        cellEl.setAttribute("role", "gridcell");
+        cellEl.tabIndex = regionIdx === 0 && cellIdx === 0 ? 0 : -1;
+
+        if (cell.hitRate === null) {
+          cellEl.classList.add("is-empty");
+        } else {
+          cellEl.style.setProperty(
+            "--cell-rate",
+            `${(cell.hitRate * 100).toFixed(1)}%`,
+          );
+        }
+
+        const rateStr =
+          cell.hitRate === null
+            ? msg.popoverNoData
+            : formatHitRatePercent(cell.hitRate);
+        cellEl.setAttribute(
+          "aria-label",
+          `${model.model} ${regionData.region} ${msg.formatGapRange(cell.gapStartMin, cell.gapEndMin)} ${rateStr} (${cell.hits}/${cell.total})`,
+        );
+
+        cellEl.addEventListener("focus", () => {
+          setRovingCell(regionIdx, cellIdx);
+          if (this.popoverCtx?.pinned && this.popoverCtx.anchor !== cellEl) {
+            return;
+          }
+          this.showPopover(cellEl, regionData.region, cell, false);
+        });
+        cellEl.addEventListener("blur", () => {
+          if (this.popoverCtx?.anchor === cellEl && !this.popoverCtx.pinned) {
+            this.hidePopover();
+          }
+        });
+        cellEl.addEventListener("keydown", (event) => {
+          const lastCellIdx = regionData.cells.length - 1;
+          const lastRegionIdx = model.regions.length - 1;
+          switch (event.key) {
+            case "ArrowRight":
+              event.preventDefault();
+              moveFocus(regionIdx, Math.min(lastCellIdx, cellIdx + 1));
+              break;
+            case "ArrowLeft":
+              event.preventDefault();
+              moveFocus(regionIdx, Math.max(0, cellIdx - 1));
+              break;
+            case "ArrowDown":
+              event.preventDefault();
+              moveFocus(Math.min(lastRegionIdx, regionIdx + 1), cellIdx);
+              break;
+            case "ArrowUp":
+              event.preventDefault();
+              moveFocus(Math.max(0, regionIdx - 1), cellIdx);
+              break;
+            case "Home":
+              event.preventDefault();
+              moveFocus(regionIdx, 0);
+              break;
+            case "End":
+              event.preventDefault();
+              moveFocus(regionIdx, lastCellIdx);
+              break;
+            case "Escape":
+              event.preventDefault();
+              this.hidePopover();
+              break;
+            default:
+              break;
+          }
+        });
+
+        rowCells.push(cellEl);
+        track.appendChild(cellEl);
+      });
+
+      cellMatrix.push(rowCells);
+
+      let scrubPointerId: number | null = null;
+      let toggleCandidate = false;
+      let lastScrubIdx = -1;
+
+      track.addEventListener("pointerdown", (event) => {
+        if (event.pointerType === "mouse" && event.button !== 0) {
+          return;
+        }
+        const idx = getCellIndexFromClientX(
+          track,
+          event.clientX,
+          regionData.cells.length,
+        );
+        const targetEl = rowCells[idx];
+        const targetCell = regionData.cells[idx];
+        if (!targetEl || !targetCell) {
+          return;
+        }
+        toggleCandidate =
+          event.pointerType === "mouse" &&
+          this.popoverCtx?.pinned === true &&
+          this.popoverCtx.anchor === targetEl;
+        scrubPointerId = event.pointerId;
+        lastScrubIdx = idx;
+        if (!toggleCandidate) {
+          setRovingCell(regionIdx, idx);
+          this.showPopover(targetEl, regionData.region, targetCell, true);
+        }
+        try {
+          track.setPointerCapture(event.pointerId);
+        } catch {
+          // Synthetic pointer events without active pointerId may reject capture.
+        }
+      });
+
+      track.addEventListener("pointermove", (event) => {
+        const idx = getCellIndexFromClientX(
+          track,
+          event.clientX,
+          regionData.cells.length,
+        );
+        const targetEl = rowCells[idx];
+        const targetCell = regionData.cells[idx];
+        if (!targetEl || !targetCell) {
+          return;
+        }
+        if (scrubPointerId === event.pointerId) {
+          if (idx !== lastScrubIdx) {
+            toggleCandidate = false;
+            lastScrubIdx = idx;
+            setRovingCell(regionIdx, idx);
+            this.showPopover(targetEl, regionData.region, targetCell, true);
+          }
+          return;
+        }
+        if (event.pointerType === "mouse" && !this.popoverCtx?.pinned) {
+          if (this.popoverCtx?.anchor !== targetEl) {
+            this.showPopover(targetEl, regionData.region, targetCell, false);
+          }
+        }
+      });
+
+      const finishScrub = (event: PointerEvent): void => {
+        if (scrubPointerId !== event.pointerId) {
+          return;
+        }
+        if (toggleCandidate) {
+          this.hidePopover();
+        }
+        scrubPointerId = null;
+        toggleCandidate = false;
+        lastScrubIdx = -1;
+        if (track.hasPointerCapture(event.pointerId)) {
+          try {
+            track.releasePointerCapture(event.pointerId);
+          } catch {
+            // Ignore capture release errors on detached pointers.
+          }
+        }
+      };
+
+      track.addEventListener("pointerup", finishScrub);
+      track.addEventListener("pointercancel", finishScrub);
+      track.addEventListener("pointerleave", () => {
+        if (
+          scrubPointerId === null &&
+          this.popoverCtx !== null &&
+          !this.popoverCtx.pinned &&
+          track.contains(this.popoverCtx.anchor)
+        ) {
+          this.hidePopover();
+        }
+      });
+
+      appendNodes(row, regionLabel, track);
+      grid.appendChild(row);
+    });
+
+    const axisRow = document.createElement("div");
+    axisRow.className = "axis-row";
+    axisRow.setAttribute("aria-hidden", "true");
+
+    const axisSpacer = document.createElement("span");
+    const axisTicks = document.createElement("div");
+    axisTicks.className = "axis-ticks";
+    for (const tick of msg.axisTicks) {
+      const t = document.createElement("span");
+      t.className = "axis-tick";
+      t.textContent = tick;
+      axisTicks.appendChild(t);
+    }
+
+    appendNodes(axisRow, axisSpacer, axisTicks);
+    grid.appendChild(axisRow);
+
+    const axisCaptionRow = document.createElement("div");
+    axisCaptionRow.className = "axis-caption-row";
+    axisCaptionRow.setAttribute("aria-hidden", "true");
+    const axisCaptionSpacer = document.createElement("span");
+    const axisCaption = document.createElement("span");
+    axisCaption.className = "axis-caption";
+    axisCaption.textContent = msg.axisLabel;
+    appendNodes(axisCaptionRow, axisCaptionSpacer, axisCaption);
+    grid.appendChild(axisCaptionRow);
+
+    appendNodes(section, head, grid);
+    return section;
+  }
+
+  private showPopover(
+    anchor: HTMLElement,
+    region: CoarseRegion,
+    cell: HeatmapCell,
+    pinned: boolean,
+  ): void {
+    const msg = MESSAGES[this.locale];
+    if (this.popoverCtx !== null && this.popoverCtx.anchor !== anchor) {
+      this.popoverCtx.anchor.classList.remove("is-selected");
+    }
+
+    this.popoverCtx = { anchor, region, cell, pinned };
+    anchor.classList.add("is-selected");
+
+    this.popoverRangeEl.textContent = msg.formatGapRange(
+      cell.gapStartMin,
+      cell.gapEndMin,
+    );
+    this.popoverRegionEl.textContent = region;
+    this.popoverHitValEl.textContent =
+      cell.hitRate === null
+        ? msg.popoverNoData
+        : formatHitRatePercent(cell.hitRate);
+    this.popoverSamplesValEl.textContent = `${cell.hits} / ${cell.total}`;
+    this.popoverTrendValEl.textContent = formatTrendDeltaPoints(
+      cell.trendDelta,
+    );
+
+    this.popoverEl.hidden = false;
+    this.positionPopover(anchor);
+  }
+
+  private positionPopover(anchor: HTMLElement): void {
+    const rect = anchor.getBoundingClientRect();
+    const popRect = this.popoverEl.getBoundingClientRect();
+    const margin = 8;
+
+    const rawLeft = rect.left + rect.width / 2 - popRect.width / 2;
+    const maxLeft = Math.max(
+      margin,
+      window.innerWidth - popRect.width - margin,
+    );
+    const left = Math.min(Math.max(margin, rawLeft), maxLeft);
+
+    const aboveTop = rect.top - popRect.height - margin;
+    const top =
+      aboveTop >= margin
+        ? aboveTop
+        : Math.min(
+            rect.bottom + margin,
+            window.innerHeight - popRect.height - margin,
+          );
+
+    this.popoverEl.style.left = `${Math.round(left)}px`;
+    this.popoverEl.style.top = `${Math.round(Math.max(margin, top))}px`;
+  }
+
+  private hidePopover(): void {
+    if (this.popoverCtx !== null) {
+      this.popoverCtx.anchor.classList.remove("is-selected");
+      this.popoverCtx = null;
+    }
+    this.popoverEl.hidden = true;
+  }
+
+  private async fetchWeather(): Promise<void> {
+    if (this.fetchController !== null) {
+      this.fetchController.abort();
+    }
+    const controller = new AbortController();
+    this.fetchController = controller;
+    this.refreshBtn.classList.add("is-loading");
+
+    if (this.lastSnapshot === null) {
+      this.viewState = { kind: "loading" };
+      this.renderViewState();
+    }
+
+    try {
+      const response = await fetch(buildWeatherUrl(), {
+        signal: controller.signal,
+        headers: { Accept: "application/json" },
+      });
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const payload: unknown = await response.json();
+      const snapshot = parseWeatherSnapshot(payload);
+      if (controller.signal.aborted) {
+        return;
+      }
+      this.lastSnapshot = snapshot;
+      this.viewState = { kind: "ready", snapshot };
+      this.hidePopover();
+      this.renderViewState();
+    } catch (err: unknown) {
+      if (controller.signal.aborted) {
+        return;
+      }
+      const detail = err instanceof Error ? err.message : String(err);
+      this.viewState = { kind: "error", detail };
+      this.hidePopover();
+      this.renderViewState();
+    } finally {
+      if (this.fetchController === controller) {
+        this.refreshBtn.classList.remove("is-loading");
+      }
+    }
+  }
+
+  private async copyOneLiner(): Promise<void> {
+    const msg = MESSAGES[this.locale];
+    if (this.copyTimer !== null) {
+      window.clearTimeout(this.copyTimer);
+      this.copyTimer = null;
+    }
+
+    try {
+      await navigator.clipboard.writeText(buildOneLiner());
+      this.copyState = "copied";
+      this.copyBtn.classList.add("is-copied");
+      this.copyBtn.setAttribute("aria-label", msg.copiedAria);
+      this.copyBtn.replaceChildren(createCheckIcon());
+      this.copyFeedbackEl.textContent = "";
+      this.copyTimer = window.setTimeout(() => {
+        this.copyState = "idle";
+        this.copyBtn.classList.remove("is-copied");
+        this.copyBtn.setAttribute("aria-label", MESSAGES[this.locale].copyAria);
+        this.copyBtn.replaceChildren(createCopyIcon());
+      }, 1600);
+    } catch {
+      this.copyState = "error";
+      this.copyFeedbackEl.textContent = msg.copyFailedLabel;
+    }
+  }
+}
+
+const mountEl = document.getElementById("app");
+if (!mountEl) {
+  throw new Error("Missing #app mount element");
+}
+
+new EmberclineHeatmapApp(mountEl);

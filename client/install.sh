@@ -1,0 +1,160 @@
+#!/bin/sh
+set -eu
+
+usage() {
+  echo "Usage: install.sh --url <EMBERCLINE_URL> (or set EMBERCLINE_URL env)" >&2
+}
+
+URL="${EMBERCLINE_URL:-}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --url)
+      if [ "$#" -lt 2 ]; then
+        echo "embercline-install: missing value for --url" >&2
+        usage
+        exit 1
+      fi
+      URL="$2"
+      shift 2
+      ;;
+    --url=*)
+      URL="${1#--url=}"
+      shift 1
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "embercline-install: unknown argument: $1" >&2
+      usage
+      exit 1
+      ;;
+  esac
+done
+
+if [ -z "$URL" ]; then
+  echo "embercline-install: EMBERCLINE_URL is required (pass --url <URL> or set EMBERCLINE_URL)" >&2
+  exit 1
+fi
+
+case "$URL" in
+  http://*|https://*)
+    ;;
+  *)
+    echo "embercline-install: URL must start with http:// or https://: $URL" >&2
+    exit 1
+    ;;
+esac
+
+if ! command -v node >/dev/null 2>&1; then
+  echo "embercline-install: node (>= 24) is required but not found in PATH" >&2
+  exit 1
+fi
+
+NODE_MAJOR="$(node -p 'Number(process.versions.node.split(".")[0])')"
+if [ "$NODE_MAJOR" -lt 24 ]; then
+  echo "embercline-install: Node.js >= 24 is required (found v$(node -p 'process.versions.node'))" >&2
+  exit 1
+fi
+
+ORIGIN="$(EMBERCLINE_CFG_URL="$URL" node -e '
+const u = new URL(process.env.EMBERCLINE_CFG_URL);
+if (u.protocol !== "http:" && u.protocol !== "https:") {
+  process.exit(1);
+}
+process.stdout.write(u.origin);
+')"
+
+if [ -z "${HOME:-}" ]; then
+  echo "embercline-install: HOME is not set" >&2
+  exit 1
+fi
+
+INSTALL_DIR="${EMBERCLINE_INSTALL_DIR:-$HOME/.local/share/embercline}"
+CONFIG_FILE="${EMBERCLINE_CONFIG_FILE:-$HOME/.config/embercline/config.json}"
+HOOKS_FILE="${AGY_HOOKS_FILE:-$HOME/.gemini/config/hooks.json}"
+
+mkdir -p "$INSTALL_DIR"
+
+SCRIPT_DIR=""
+if [ -n "${0:-}" ] && [ -f "$0" ]; then
+  SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+fi
+
+if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/filter.mjs" ] && [ -f "$SCRIPT_DIR/embercline-hook.mjs" ]; then
+  cp "$SCRIPT_DIR/filter.mjs" "$INSTALL_DIR/filter.mjs"
+  cp "$SCRIPT_DIR/embercline-hook.mjs" "$INSTALL_DIR/embercline-hook.mjs"
+else
+  if [ -n "${EMBERCLINE_RAW_BASE:-}" ]; then
+    RAW_BASE="${EMBERCLINE_RAW_BASE%/}"
+  else
+    RAW_BASE="${ORIGIN}/client"
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "embercline-install: curl is required to download client files from $RAW_BASE" >&2
+    exit 1
+  fi
+  curl -fsSL "$RAW_BASE/filter.mjs" -o "$INSTALL_DIR/filter.mjs"
+  curl -fsSL "$RAW_BASE/embercline-hook.mjs" -o "$INSTALL_DIR/embercline-hook.mjs"
+fi
+
+chmod 755 "$INSTALL_DIR/embercline-hook.mjs"
+
+EMBERCLINE_CFG_FILE="$CONFIG_FILE" \
+EMBERCLINE_CFG_URL="$URL" \
+EMBERCLINE_HOOKS_FILE="$HOOKS_FILE" \
+EMBERCLINE_HOOK_SCRIPT="$INSTALL_DIR/embercline-hook.mjs" \
+node -e '
+const fs = require("node:fs");
+const path = require("node:path");
+
+const configFile = process.env.EMBERCLINE_CFG_FILE;
+const url = process.env.EMBERCLINE_CFG_URL;
+const hooksFile = process.env.EMBERCLINE_HOOKS_FILE;
+const hookScript = process.env.EMBERCLINE_HOOK_SCRIPT;
+
+// Validate URL strictly before writing config
+const parsedUrl = new URL(url);
+if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+  throw new Error("URL must use http or https protocol");
+}
+const normalizedUrl = parsedUrl.toString().replace(/\/+$/, "");
+
+function writeJsonAtomic(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+  fs.renameSync(tmpPath, filePath);
+}
+
+writeJsonAtomic(configFile, { url: normalizedUrl });
+
+let hooks = {};
+if (fs.existsSync(hooksFile)) {
+  const raw = fs.readFileSync(hooksFile, "utf8");
+  if (raw.trim().length > 0) {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`Existing hooks file is not a JSON object: ${hooksFile}`);
+    }
+    hooks = parsed;
+  }
+}
+
+hooks.embercline = {
+  Stop: [
+    {
+      type: "command",
+      command: `node "${hookScript}"`,
+      timeout: 5,
+    },
+  ],
+};
+
+writeJsonAtomic(hooksFile, hooks);
+'
+
+echo "embercline-install: installed to $INSTALL_DIR"
+echo "embercline-install: configured endpoint in $CONFIG_FILE"
+echo "embercline-install: registered Stop hook in $HOOKS_FILE"

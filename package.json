@@ -1,0 +1,29 @@
+{
+  "name": "embercline",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Public prompt-cache weather observatory for agy (Antigravity CLI) on Cloudflare Workers.",
+  "type": "module",
+  "packageManager": "pnpm@11.6.0",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "format": "biome format --write .",
+    "lint": "biome check .",
+    "typecheck": "tsc --noEmit",
+    "build": "vite build && WRANGLER_SEND_METRICS=false WRANGLER_HIDE_BANNER=true wrangler deploy --dry-run --outdir .wrangler/dry-run",
+    "test": "vitest run --passWithNoTests",
+    "dev:web": "vite",
+    "dev:worker": "wrangler dev"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.0.0",
+    "@cloudflare/workers-types": "^4.20260401.0",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.0",
+    "vite": "^6.2.0",
+    "vitest": "^3.1.0",
+    "wrangler": "^4.10.0"
+  }
+}
