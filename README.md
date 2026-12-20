@@ -63,18 +63,12 @@ Both the lightweight client (`client/`) and the Cloudflare Workers + SQLite Dura
 
 ## Quick Start (Lightweight `agy` Client)
 
-> **Public Endpoint Status / 公開サーバー開通状況**
->
-> The official public Embercline observatory endpoint is currently being prepared for launch. Once it is live, the ready-to-run one-liner with the live URL will be published here. Until then, replace `<YOUR_EMBERCLINE_ORIGIN>` with your own deployment origin or `http://127.0.0.1:8787` when testing against a local `pnpm dev:worker` instance.
->
-> 公式の公開観測サーバーエンドポイントは現在開通準備中です。開通しだい、実 URL 入りの導入ワンライナーをここへ掲載します。それまでのあいだは、`<YOUR_EMBERCLINE_ORIGIN>` をご自身の配備先オリジン、または手元で `pnpm dev:worker` を起動した確認用 URL（`http://127.0.0.1:8787`）へ置き換えてお使いください。
-
 Requires Node.js 24+ (zero external npm dependencies).
 
 ### Install `Stop` hook (one-liner)
 
 ```sh
-curl -fsSL "<YOUR_EMBERCLINE_ORIGIN>/install.sh" | sh -s -- --url "<YOUR_EMBERCLINE_ORIGIN>"
+curl -fsSL "https://embercline.uyuris.dev/install.sh" | sh -s -- --url "https://embercline.uyuris.dev"
 ```
 
 From a local checkout (for example, against `pnpm dev:worker` on `http://127.0.0.1:8787`), run:
@@ -94,7 +88,7 @@ node client/embercline-hook.mjs --dry-run /path/to/transcript.jsonl
 ### Read-only weather snapshot (`--read-only`)
 
 ```sh
-EMBERCLINE_URL="<YOUR_EMBERCLINE_ORIGIN>" \
+EMBERCLINE_URL="https://embercline.uyuris.dev" \
   node client/embercline-hook.mjs --read-only --resolution 5 --window 60
 ```
 
