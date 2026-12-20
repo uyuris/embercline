@@ -2,12 +2,16 @@
   "$schema": "https://biomejs.dev/schemas/2.6.11/schema.json",
   "files": {
     "includes": [
-      "**",
-      "!.agents",
-      "!.claude",
-      "!dist",
-      "!.wrangler",
-      "!node_modules"
+      "src/**",
+      "web/**",
+      "client/**",
+      "tests/**",
+      "package.json",
+      "tsconfig.json",
+      "biome.json",
+      "vite.config.ts",
+      "vitest.config.ts",
+      "wrangler.jsonc"
     ]
   },
   "formatter": {

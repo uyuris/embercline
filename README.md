@@ -56,24 +56,34 @@ Both the lightweight client (`client/`) and the Cloudflare Workers + SQLite Dura
 - **No IP storage**: The server maps Cloudflare's coarse continent code to `APAC` / `NAM` / `EUR` / `OTHER` and never stores or logs IP addresses. The web UI displays all 4 fixed region rows (`APAC` / `NAM` / `EUR` / `OTHER`) side by side per model.
 - **Strict 60-minute ephemeral storage**: No D1, R2, or external database is used. A single global SQLite-backed Durable Object (`EmberclineWeatherDO`) maintains a fixed 60-slot ring buffer (1 slot per minute, checkpointed at most once per minute). Observations older than 60 minutes are excluded from reads and physically overwritten.
 - **Self-inflicted miss filtering, majority cache-read definition, and allowed base models**:
-  - Client side (`client/filter.mjs`) defines `cache_hit` as majority cache read (`2 * cacheReadTokens > totalInputTokens`) and excludes: (1) first turn of a conversation, (2) raw `model` string mismatch including `effort` suffix (`gemini-4-neon-medium` vs `gemini-4-neon-high`), (3) `<USER_SETTINGS_CHANGE>` between turns, (4) total input token decrease (compaction), (5) local `~/.gemini/config/` hash change, and (6) models outside the allowed base-model set.
-  - Server side (`src/normalize.ts`) strips one trailing effort suffix (`-minimal` / `-low` / `-medium` / `-high` / `-xhigh`), enforces the closed set of 4 base models (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen-tiered`, `gemini-helium`), and aggregates by **base model × coarse region × route**.
+  - Client side (`client/filter.mjs`) scans only the trailing 256 KiB of `transcript.jsonl` in `O(1)`, tracks per-conversation UUID cursors and hashes of 4 local settings files (`.gemini/antigravity-cli/settings.json`, `.gemini/config/config.json`, `.gemini/config/hooks.json`, `.gemini/config/mcp_config.json`) in `~/.local/state/embercline/state.json`, defines `cache_hit` as strictly greater than 50% cache read (`2 * cacheReadTokens > totalInputTokens`) consistent with `read_ratio_band` (`<= 50%` maps to `"0"` / `"1_25"` / `"25_50"`, `> 50%` maps to `"50_75"` / `"75_100"`), and excludes: (1) first turn of a conversation, (2) raw `model` string mismatch including `effort` suffix (`gemini-4-neon-medium` vs `gemini-4-neon-high`), (3) `<USER_SETTINGS_CHANGE>` between turns, (4) total input token decrease (compaction), (5) per-conversation local settings hash change, and (6) models outside the allowed base-model set.
+  - Server side (`src/normalize.ts`) strips one trailing effort suffix (`-minimal` / `-low` / `-medium` / `-high` / `-xhigh`), enforces the closed set of 4 base models (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen-tiered`, `gemini-helium`), validates consistency between `cache_hit` and `read_ratio_band` (rejecting mismatched payloads with HTTP 400), and aggregates by **base model × coarse region × route**.
 
 ---
 
 ## Quick Start (Lightweight `agy` Client)
+
+> **Public Endpoint Status / 公開サーバー開通状況**
+>
+> The official public Embercline observatory endpoint is currently being prepared for launch. Once it is live, the ready-to-run one-liner with the live URL will be published here. Until then, replace `<YOUR_EMBERCLINE_ORIGIN>` with your own deployment origin or `http://127.0.0.1:8787` when testing against a local `pnpm dev:worker` instance.
+>
+> 公式の公開観測サーバーエンドポイントは現在開通準備中です。開通しだい、実 URL 入りの導入ワンライナーをここへ掲載します。それまでのあいだは、`<YOUR_EMBERCLINE_ORIGIN>` をご自身の配備先オリジン、または手元で `pnpm dev:worker` を起動した確認用 URL（`http://127.0.0.1:8787`）へ置き換えてお使いください。
 
 Requires Node.js 24+ (zero external npm dependencies).
 
 ### Install `Stop` hook (one-liner)
 
 ```sh
-curl -fsSL "https://embercline.example.com/install.sh" | sh -s -- --url "https://embercline.example.com"
+curl -fsSL "<YOUR_EMBERCLINE_ORIGIN>/install.sh" | sh -s -- --url "<YOUR_EMBERCLINE_ORIGIN>"
 ```
 
-From a local checkout, you can also run `sh client/install.sh --url "https://embercline.example.com"`.
+From a local checkout (for example, against `pnpm dev:worker` on `http://127.0.0.1:8787`), run:
 
-`client/install.sh` installs `client/filter.mjs` and `client/embercline-hook.mjs` into `~/.local/share/embercline` (fetched from the same origin `<origin>/client/` during piped execution, or copied from the local checkout), saves the endpoint URL to `~/.config/embercline/config.json`, records the local config hash in `~/.local/state/embercline/state.json`, and merges an idempotent `hooks.embercline` (`Stop`) entry into `~/.gemini/config/hooks.json` without modifying existing hooks. The hook spawns a detached background sender and exits immediately so `agy` is never blocked.
+```sh
+sh client/install.sh --url "http://127.0.0.1:8787"
+```
+
+`client/install.sh` installs `client/filter.mjs` and `client/embercline-hook.mjs` into `~/.local/share/embercline` (fetched from the same origin `<origin>/client/` during piped execution, or copied from the local checkout), saves the endpoint URL to `~/.config/embercline/config.json`, and merges an idempotent `hooks.embercline` (`Stop`) entry into `~/.gemini/config/hooks.json` without modifying existing hooks. At runtime, the hook spawns a detached background sender and exits immediately so `agy` is never blocked; the sender scans the trailing 256 KiB of `transcript.jsonl`, advances per-conversation cursors and 4-file settings hashes in `~/.local/state/embercline/state.json`, and posts every newly eligible pair.
 
 ### Inspect locally without sending (`--dry-run`)
 
@@ -84,9 +94,11 @@ node client/embercline-hook.mjs --dry-run /path/to/transcript.jsonl
 ### Read-only weather snapshot (`--read-only`)
 
 ```sh
-EMBERCLINE_URL="https://embercline.example.com" \
+EMBERCLINE_URL="<YOUR_EMBERCLINE_ORIGIN>" \
   node client/embercline-hook.mjs --read-only --resolution 5 --window 60
 ```
+
+When testing locally with `pnpm dev:worker`, set `EMBERCLINE_URL="http://127.0.0.1:8787"`.
 
 ---
 

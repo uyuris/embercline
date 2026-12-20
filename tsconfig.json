@@ -20,5 +20,5 @@
     "vite.config.ts",
     "vitest.config.ts"
   ],
-  "exclude": ["node_modules", "dist", ".wrangler", ".agents", ".claude"]
+  "exclude": ["node_modules", "dist", ".wrangler"]
 }

@@ -157,6 +157,12 @@ export function validateObservationInput(
   if (typeof obj.cache_hit !== "boolean") {
     throw new ValidationError("cache_hit must be a boolean");
   }
+  const isHighBand = readRatioBand === "50_75" || readRatioBand === "75_100";
+  if (obj.cache_hit !== isHighBand) {
+    throw new ValidationError(
+      `cache_hit (${String(obj.cache_hit)}) is inconsistent with read_ratio_band (${readRatioBand})`,
+    );
+  }
 
   return {
     model,

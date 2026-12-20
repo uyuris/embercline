@@ -59,8 +59,32 @@ if [ "$NODE_MAJOR" -lt 24 ]; then
 fi
 
 ORIGIN="$(EMBERCLINE_CFG_URL="$URL" node -e '
-const u = new URL(process.env.EMBERCLINE_CFG_URL);
+const raw = process.env.EMBERCLINE_CFG_URL;
+let u;
+try {
+  u = new URL(raw);
+} catch {
+  process.stderr.write(`embercline-install: invalid URL: ${raw}\n`);
+  process.exit(1);
+}
 if (u.protocol !== "http:" && u.protocol !== "https:") {
+  process.stderr.write(`embercline-install: URL must use http or https protocol: ${raw}\n`);
+  process.exit(1);
+}
+const host = u.hostname.toLowerCase().replace(/\.+$/, "");
+const isReserved =
+  host === "example.com" ||
+  host === "example.net" ||
+  host === "example.org" ||
+  host.endsWith(".example.com") ||
+  host.endsWith(".example.net") ||
+  host.endsWith(".example.org") ||
+  host === "example" ||
+  host.endsWith(".example") ||
+  host === "invalid" ||
+  host.endsWith(".invalid");
+if (isReserved) {
+  process.stderr.write(`embercline-install: URL uses a reserved RFC 2606 example/invalid host (${host}); pass your actual Embercline endpoint URL\n`);
   process.exit(1);
 }
 process.stdout.write(u.origin);
@@ -118,6 +142,21 @@ const hookScript = process.env.EMBERCLINE_HOOK_SCRIPT;
 const parsedUrl = new URL(url);
 if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
   throw new Error("URL must use http or https protocol");
+}
+const host = parsedUrl.hostname.toLowerCase().replace(/\.+$/, "");
+if (
+  host === "example.com" ||
+  host === "example.net" ||
+  host === "example.org" ||
+  host.endsWith(".example.com") ||
+  host.endsWith(".example.net") ||
+  host.endsWith(".example.org") ||
+  host === "example" ||
+  host.endsWith(".example") ||
+  host === "invalid" ||
+  host.endsWith(".invalid")
+) {
+  throw new Error(`URL uses a reserved RFC 2606 example/invalid host (${host})`);
 }
 const normalizedUrl = parsedUrl.toString().replace(/\/+$/, "");
 
