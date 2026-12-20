@@ -22,6 +22,12 @@ import {
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 const GITHUB_REPO_URL = "https://github.com/uyuris/embercline";
+const AUTO_REFRESH_INTERVAL_MS = 60_000;
+const VISIBILITY_REFRESH_MIN_AGE_MS = 20_000;
+const MIN_MANUAL_LOADING_MS = 580;
+const UPDATED_FLASH_MS = 600;
+
+type FetchTrigger = "initial" | "manual" | "auto";
 
 interface PopoverContext {
   readonly anchor: HTMLElement;
@@ -168,14 +174,15 @@ function buildOneLiner(): string {
   return `curl -fsSL "${origin}/install.sh" | sh -s -- --url "${origin}"`;
 }
 
-function formatUtcHourMinute(iso: string): string {
+function formatUtcTimestamp(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) {
-    return "--:-- UTC";
+    return "--:--:-- UTC";
   }
   const hh = String(date.getUTCHours()).padStart(2, "0");
   const mm = String(date.getUTCMinutes()).padStart(2, "0");
-  return `${hh}:${mm} UTC`;
+  const ss = String(date.getUTCSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss} UTC`;
 }
 
 class EmberclineHeatmapApp {
@@ -183,7 +190,12 @@ class EmberclineHeatmapApp {
   private resolution: ResolutionMinutes = DEFAULT_RESOLUTION;
   private viewState: ViewState = { kind: "loading" };
   private lastSnapshot: WeatherSnapshot | null = null;
+  private resolutionInvalid = false;
   private fetchController: AbortController | null = null;
+  private autoRefreshTimer: number | null = null;
+  private lastFetchAtMs: number | null = null;
+  private loadingHoldTimer: number | null = null;
+  private updatedFlashTimer: number | null = null;
   private copyState: "idle" | "copied" | "error" = "idle";
   private copyTimer: number | null = null;
   private popoverCtx: PopoverContext | null = null;
@@ -234,17 +246,19 @@ class EmberclineHeatmapApp {
     if (resResult.ok) {
       this.resolution = resResult.value;
     } else {
+      this.resolutionInvalid = true;
       this.viewState = { kind: "error", detail: resResult.detail };
     }
 
     this.buildShell();
     this.bindGlobalDismiss();
+    this.bindVisibilityLifecycle();
     this.renderLocaleTexts();
     this.renderResolutionControls();
     this.renderViewState();
 
     if (resResult.ok) {
-      void this.fetchWeather();
+      void this.fetchWeather("initial");
     }
   }
 
@@ -294,7 +308,7 @@ class EmberclineHeatmapApp {
     this.refreshBtn.className = "icon-btn";
     this.refreshBtn.appendChild(createRefreshIcon());
     this.refreshBtn.addEventListener("click", () => {
-      void this.fetchWeather();
+      void this.fetchWeather("manual");
     });
 
     this.githubLinkEl = document.createElement("a");
@@ -370,7 +384,7 @@ class EmberclineHeatmapApp {
 
     this.timeEl = document.createElement("span");
     this.timeEl.className = "meta-time";
-    this.timeEl.textContent = "--:-- UTC";
+    this.timeEl.textContent = "--:--:-- UTC";
 
     appendNodes(meta, this.totalSamplesEl, this.timeEl);
     appendNodes(toolbar, resolutionControl, legend, meta);
@@ -500,6 +514,75 @@ class EmberclineHeatmapApp {
     });
   }
 
+  private bindVisibilityLifecycle(): void {
+    document.addEventListener("visibilitychange", () => {
+      if (this.resolutionInvalid) {
+        return;
+      }
+      if (document.visibilityState !== "visible") {
+        this.clearAutoRefreshTimer();
+        return;
+      }
+      const now = Date.now();
+      const elapsed =
+        this.lastFetchAtMs === null
+          ? VISIBILITY_REFRESH_MIN_AGE_MS
+          : now - this.lastFetchAtMs;
+      if (elapsed >= VISIBILITY_REFRESH_MIN_AGE_MS) {
+        void this.fetchWeather("auto");
+      } else {
+        this.scheduleAutoRefresh();
+      }
+    });
+  }
+
+  private clearAutoRefreshTimer(): void {
+    if (this.autoRefreshTimer !== null) {
+      window.clearTimeout(this.autoRefreshTimer);
+      this.autoRefreshTimer = null;
+    }
+  }
+
+  private scheduleAutoRefresh(): void {
+    this.clearAutoRefreshTimer();
+    if (this.resolutionInvalid || document.visibilityState !== "visible") {
+      return;
+    }
+    this.autoRefreshTimer = window.setTimeout(() => {
+      this.autoRefreshTimer = null;
+      if (document.visibilityState !== "visible") {
+        return;
+      }
+      void this.fetchWeather("auto");
+    }, AUTO_REFRESH_INTERVAL_MS);
+  }
+
+  private clearLoadingHoldTimer(): void {
+    if (this.loadingHoldTimer !== null) {
+      window.clearTimeout(this.loadingHoldTimer);
+      this.loadingHoldTimer = null;
+    }
+  }
+
+  private clearButtonLoading(): void {
+    this.refreshBtn.classList.remove("is-loading");
+    this.refreshBtn.removeAttribute("aria-busy");
+  }
+
+  private triggerUpdatedFlash(): void {
+    if (this.updatedFlashTimer !== null) {
+      window.clearTimeout(this.updatedFlashTimer);
+      this.updatedFlashTimer = null;
+    }
+    this.timeEl.classList.remove("is-updated");
+    void this.timeEl.offsetWidth;
+    this.timeEl.classList.add("is-updated");
+    this.updatedFlashTimer = window.setTimeout(() => {
+      this.updatedFlashTimer = null;
+      this.timeEl.classList.remove("is-updated");
+    }, UPDATED_FLASH_MS);
+  }
+
   private syncQueryParam(key: "lang" | "res", value: string): void {
     const url = new URL(window.location.href);
     url.searchParams.set(key, value);
@@ -524,6 +607,7 @@ class EmberclineHeatmapApp {
       return;
     }
     this.resolution = next;
+    this.resolutionInvalid = false;
     this.syncQueryParam("res", String(next));
     this.hidePopover();
     this.renderResolutionControls();
@@ -532,7 +616,7 @@ class EmberclineHeatmapApp {
       this.renderViewState();
       return;
     }
-    void this.fetchWeather();
+    void this.fetchWeather("initial");
   }
 
   private renderLocaleTexts(): void {
@@ -613,7 +697,7 @@ class EmberclineHeatmapApp {
     }
 
     const snap = this.viewState.snapshot;
-    this.timeEl.textContent = formatUtcHourMinute(snap.generated_at);
+    this.timeEl.textContent = formatUtcTimestamp(snap.generated_at);
 
     const summary = aggregateModelHeatmaps(snap, this.resolution);
     this.totalSamplesEl.textContent = msg.formatSampleCount(
@@ -990,13 +1074,22 @@ class EmberclineHeatmapApp {
     this.popoverEl.hidden = true;
   }
 
-  private async fetchWeather(): Promise<void> {
+  private async fetchWeather(trigger: FetchTrigger): Promise<void> {
     if (this.fetchController !== null) {
       this.fetchController.abort();
     }
     const controller = new AbortController();
     this.fetchController = controller;
-    this.refreshBtn.classList.add("is-loading");
+    const startedAt = Date.now();
+    this.lastFetchAtMs = startedAt;
+    this.scheduleAutoRefresh();
+
+    const showButtonLoading = trigger === "manual" || trigger === "initial";
+    if (showButtonLoading) {
+      this.clearLoadingHoldTimer();
+      this.refreshBtn.classList.add("is-loading");
+      this.refreshBtn.setAttribute("aria-busy", "true");
+    }
 
     if (this.lastSnapshot === null) {
       this.viewState = { kind: "loading" };
@@ -1006,6 +1099,7 @@ class EmberclineHeatmapApp {
     try {
       const response = await fetch(buildWeatherUrl(), {
         signal: controller.signal,
+        cache: "no-store",
         headers: { Accept: "application/json" },
       });
       if (!response.ok) {
@@ -1016,10 +1110,14 @@ class EmberclineHeatmapApp {
       if (controller.signal.aborted) {
         return;
       }
+      const hadSnapshot = this.lastSnapshot !== null;
       this.lastSnapshot = snapshot;
       this.viewState = { kind: "ready", snapshot };
       this.hidePopover();
       this.renderViewState();
+      if (hadSnapshot || trigger === "manual") {
+        this.triggerUpdatedFlash();
+      }
     } catch (err: unknown) {
       if (controller.signal.aborted) {
         return;
@@ -1030,7 +1128,20 @@ class EmberclineHeatmapApp {
       this.renderViewState();
     } finally {
       if (this.fetchController === controller) {
-        this.refreshBtn.classList.remove("is-loading");
+        this.fetchController = null;
+        if (trigger === "manual") {
+          const remaining = MIN_MANUAL_LOADING_MS - (Date.now() - startedAt);
+          if (remaining > 0) {
+            this.loadingHoldTimer = window.setTimeout(() => {
+              this.loadingHoldTimer = null;
+              this.clearButtonLoading();
+            }, remaining);
+          } else {
+            this.clearButtonLoading();
+          }
+        } else if (showButtonLoading) {
+          this.clearButtonLoading();
+        }
       }
     }
   }

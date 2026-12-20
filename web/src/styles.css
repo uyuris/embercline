@@ -43,6 +43,8 @@
 
   --dur-fast: 140ms;
   --dur-med: 200ms;
+  --dur-spin: 580ms;
+  --dur-flash: 600ms;
   --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
@@ -177,6 +179,11 @@ body {
   color: var(--text-primary);
 }
 
+.tab-btn:active {
+  background-color: var(--bg-hover);
+  color: var(--text-primary);
+}
+
 .tab-btn.is-active {
   background-color: var(--bg-subtle);
   color: var(--text-primary);
@@ -200,13 +207,26 @@ body {
   transition:
     background-color var(--dur-fast) var(--ease-out),
     border-color var(--dur-fast) var(--ease-out),
-    color var(--dur-fast) var(--ease-out);
+    color var(--dur-fast) var(--ease-out),
+    transform var(--dur-fast) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out);
 }
 
 .icon-btn:hover {
   background-color: var(--bg-subtle);
   border-color: var(--border-strong);
   color: var(--text-primary);
+}
+
+.icon-btn:active {
+  background-color: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+  transform: translateY(1px);
+}
+
+.icon-btn svg {
+  pointer-events: none;
 }
 
 .icon-btn.is-copied {
@@ -220,7 +240,7 @@ body {
 }
 
 .icon-btn.is-loading .icon-svg {
-  animation: spin 700ms linear infinite;
+  animation: spin var(--dur-spin) linear infinite;
 }
 
 @keyframes spin {
@@ -297,6 +317,28 @@ body {
 
 .meta-time {
   color: var(--text-muted);
+  transition:
+    color var(--dur-med) var(--ease-out),
+    opacity var(--dur-med) var(--ease-out);
+}
+
+.meta-time.is-updated {
+  animation: meta-updated var(--dur-flash) var(--ease-out) 1;
+}
+
+@keyframes meta-updated {
+  0% {
+    color: var(--accent-ember);
+    opacity: 0.65;
+  }
+  35% {
+    color: var(--accent-ember);
+    opacity: 1;
+  }
+  100% {
+    color: var(--text-muted);
+    opacity: 1;
+  }
 }
 
 /* Main stack */
@@ -642,12 +684,35 @@ a:focus-visible {
   .icon-btn,
   .tab-btn,
   .heat-cell,
-  .cell-popover {
+  .cell-popover,
+  .meta-time {
     transition-property: opacity;
     transition-duration: var(--dur-fast);
   }
 
+  .icon-btn:active {
+    transform: none;
+    opacity: 0.72;
+  }
+
+  .icon-btn.is-loading {
+    opacity: 0.55;
+  }
+
   .icon-btn.is-loading .icon-svg {
     animation: none;
+  }
+
+  .meta-time.is-updated {
+    animation: meta-updated-reduced var(--dur-med) var(--ease-out) 1;
+  }
+
+  @keyframes meta-updated-reduced {
+    0% {
+      opacity: 0.45;
+    }
+    100% {
+      opacity: 1;
+    }
   }
 }
