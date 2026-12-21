@@ -622,7 +622,7 @@ class EmberclineHeatmapApp {
   private renderLocaleTexts(): void {
     const msg = MESSAGES[this.locale];
 
-    // ui-prose-exception: 1797508030962-53450efa
+    // ui-prose-exception: 1797822091616-68fd7c3d
     this.premiseEl.textContent = msg.premiseText;
 
     this.langGroupEl.setAttribute("aria-label", msg.langSwitchAria);

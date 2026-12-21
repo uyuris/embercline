@@ -26,9 +26,9 @@ export interface Messages {
 }
 
 const EN_MESSAGES: Messages = {
-  // ui-prose-exception: 1797508030962-53450efa
+  // ui-prose-exception: 1797822091616-68fd7c3d
   premiseText:
-    "Empirical prompt-cache hit rates for Antigravity CLI observed over the last 60 minutes, plotted by elapsed time since the previous request (horizontal) and observation region (vertical).",
+    "Anonymous 60-minute prompt-cache hit rates by model, plotted by elapsed time since the previous request (horizontal) and region (vertical). Effective lifetime can drop from 40+ minutes to under 20 under load: check before appending to an idle heavy session to decide whether to summarize and start fresh, or read GET /api/v1/weather from your harness or scripts to adjust wait limits and fallback strategies.",
   axisLabel: "Elapsed time since previous request (0m → 60m)",
   axisTicks: ["0m", "15m", "30m", "45m", "60m"],
   legendNoData: "No data",
@@ -59,9 +59,9 @@ const EN_MESSAGES: Messages = {
 };
 
 const JA_MESSAGES: Messages = {
-  // ui-prose-exception: 1797508030962-53450efa
+  // ui-prose-exception: 1797822091616-68fd7c3d
   premiseText:
-    "直近 60 分間に観測された Antigravity CLI のプロンプトキャッシュ実測ヒット率です。横軸は前回リクエストからの経過時間、縦軸は観測地域を表します。",
+    "直近60分の匿名実測によるモデル別のプロンプトキャッシュ生存率・ヒット率（横軸＝前回リクエストからの経過時間、縦軸＝観測地域）です。実効寿命は混雑度で40分台から20分以下へ急に縮むため、放置した重い対話へ追記する前に要約や新規セッションへの切り替えを判断できます。公開 API（GET /api/v1/weather）から生存曲線を取得し、自前のハーネスや自動化スクリプトの待機上限・退避戦略の調整にも組み込めます。",
   axisLabel: "経過時間（0分＝直後 → 60分）",
   axisTicks: ["0分", "15分", "30分", "45分", "60分"],
   legendNoData: "未観測",
