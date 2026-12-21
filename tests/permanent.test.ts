@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   utimesSync,
@@ -14,6 +15,7 @@ import {
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import { describe, it } from "node:test";
 import {
   acquireStateLock,
@@ -2236,7 +2238,6 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
 
   it("batches observations (max 64), commits cursors only after HTTP 2xx, supports --record/--detach, and hardens URL/lock/stdin/install.sh", async () => {
     const tmpRoot = mkdtempSync(join(tmpdir(), "embercline-client-test-"));
-    const hookScript = join(process.cwd(), "client", "embercline-hook.mjs");
     const installScript = join(process.cwd(), "client", "install.sh");
     const convId = "11111111-2222-3333-4444-555555555555";
     const transcriptDir = join(
@@ -2370,38 +2371,71 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       };
       delete baseEnv.EMBERCLINE_URL;
 
-      const runHookCli = (
+      const runMainInProcess = async (
         cliArgs: string[],
-        options: { env: NodeJS.ProcessEnv; input?: string },
-      ) =>
-        new Promise<{ status: number | null; stdout: string; stderr: string }>(
-          (resolve, reject) => {
-            const child = spawn(process.execPath, [hookScript, ...cliArgs], {
-              env: options.env,
-              stdio: ["pipe", "pipe", "pipe"],
-            });
-            let stdout = "";
-            let stderr = "";
-            child.stdout.setEncoding("utf8");
-            child.stderr.setEncoding("utf8");
-            child.stdout.on("data", (d) => {
-              stdout += d;
-            });
-            child.stderr.on("data", (d) => {
-              stderr += d;
-            });
-            child.on("error", reject);
-            child.on("close", (status) => {
-              resolve({ status, stdout, stderr });
-            });
-            child.stdin.on("error", () => {});
-            if (options.input !== undefined) {
-              child.stdin.end(options.input);
+        options: {
+          envOverrides?: Record<string, string | undefined>;
+          input?: string;
+        } = {},
+      ) => {
+        const savedEnv = new Map<string, string | undefined>();
+        for (const [key, val] of Object.entries(options.envOverrides ?? {})) {
+          savedEnv.set(key, process.env[key]);
+          if (val === undefined) {
+            delete process.env[key];
+          } else {
+            process.env[key] = val;
+          }
+        }
+        const origStdoutWrite = process.stdout.write.bind(process.stdout);
+        const origStderrWrite = process.stderr.write.bind(process.stderr);
+        const origStdinDesc = Object.getOwnPropertyDescriptor(process, "stdin");
+        let stdout = "";
+        let stderr = "";
+        let fakeStdin: Readable | null = null;
+        process.stdout.write = ((chunk: string | Uint8Array) => {
+          stdout +=
+            typeof chunk === "string"
+              ? chunk
+              : Buffer.from(chunk).toString("utf8");
+          return true;
+        }) as typeof process.stdout.write;
+        process.stderr.write = ((chunk: string | Uint8Array) => {
+          stderr +=
+            typeof chunk === "string"
+              ? chunk
+              : Buffer.from(chunk).toString("utf8");
+          return true;
+        }) as typeof process.stderr.write;
+        if (options.input !== undefined) {
+          fakeStdin = Readable.from([Buffer.from(options.input, "utf8")]);
+          Object.defineProperty(process, "stdin", {
+            value: fakeStdin,
+            configurable: true,
+          });
+        }
+        try {
+          await runMain(cliArgs);
+          return {
+            stdout,
+            stderr,
+            stdinDestroyed: fakeStdin?.destroyed ?? false,
+          };
+        } finally {
+          process.stdout.write = origStdoutWrite;
+          process.stderr.write = origStderrWrite;
+          if (origStdinDesc) {
+            Object.defineProperty(process, "stdin", origStdinDesc);
+          }
+          for (const [key, val] of savedEnv.entries()) {
+            if (val === undefined) {
+              delete process.env[key];
             } else {
-              child.stdin.end();
+              process.env[key] = val;
             }
-          },
-        );
+          }
+        }
+      };
 
       const savedAgyHome = process.env.AGY_HOME_DIR;
       const savedStateFile = process.env.EMBERCLINE_STATE_FILE;
@@ -2534,9 +2568,9 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
         },
       });
 
-      // --record --detach returns 0 immediately and detached child delivers POST
+      // --record --detach returns immediately and detached child delivers POST
       const beforeDetachCount = receivedRequests.length;
-      const recDetach = await runHookCli(
+      const recDetach = await runMainInProcess(
         [
           "--record",
           "--model",
@@ -2550,10 +2584,17 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
           baseUrl,
           "--detach",
         ],
-        { env: baseEnv },
+        {
+          envOverrides: {
+            AGY_HOME_DIR: tmpRoot,
+            EMBERCLINE_STATE_FILE: statePath,
+            EMBERCLINE_CONFIG_FILE: join(tmpRoot, "missing-config.json"),
+            EMBERCLINE_URL: undefined,
+          },
+        },
       );
-      assert.equal(recDetach.status, 0);
       assert.equal(recDetach.stdout, "");
+      assert.equal(recDetach.stderr, "");
       const detachDeadline = Date.now() + 5000;
       while (
         receivedRequests.length <= beforeDetachCount &&
@@ -2688,32 +2729,47 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
         transcriptPath,
         pad: "x".repeat(MAX_STDIN_BYTES + 4096),
       });
-      const [hookMissingCfg, hookCorruptCfg, hookBadStdin, hookOversizeStdin] =
-        await Promise.all([
-          runHookCli(["--hook"], { env: baseEnv, input: "{}" }),
-          runHookCli(["--hook"], {
-            env: { ...baseEnv, EMBERCLINE_CONFIG_FILE: corruptCfgPath },
-            input: "{}",
-          }),
-          runHookCli(["--hook"], {
-            env: { ...baseEnv, EMBERCLINE_CONFIG_FILE: validCfgPath },
-            input: "not-valid-json",
-          }),
-          runHookCli(["--hook"], {
-            env: { ...baseEnv, EMBERCLINE_CONFIG_FILE: validCfgPath },
-            input: hugePayload,
-          }),
-        ]);
+      const hookBaseOverrides = {
+        AGY_HOME_DIR: tmpRoot,
+        EMBERCLINE_STATE_FILE: statePath,
+        EMBERCLINE_CONFIG_FILE: join(tmpRoot, "missing-config.json"),
+        EMBERCLINE_URL: undefined,
+      };
+      const hookMissingCfg = await runMainInProcess(["--hook"], {
+        envOverrides: hookBaseOverrides,
+        input: "{}",
+      });
+      const hookCorruptCfg = await runMainInProcess(["--hook"], {
+        envOverrides: {
+          ...hookBaseOverrides,
+          EMBERCLINE_CONFIG_FILE: corruptCfgPath,
+        },
+        input: "{}",
+      });
+      const hookBadStdin = await runMainInProcess(["--hook"], {
+        envOverrides: {
+          ...hookBaseOverrides,
+          EMBERCLINE_CONFIG_FILE: validCfgPath,
+        },
+        input: "not-valid-json",
+      });
+      const hookOversizeStdin = await runMainInProcess(["--hook"], {
+        envOverrides: {
+          ...hookBaseOverrides,
+          EMBERCLINE_CONFIG_FILE: validCfgPath,
+        },
+        input: hugePayload,
+      });
       for (const hr of [
         hookMissingCfg,
         hookCorruptCfg,
         hookBadStdin,
         hookOversizeStdin,
       ]) {
-        assert.equal(hr.status, 0);
         assert.equal(hr.stdout, "{}\n");
         assert.equal(hr.stderr, "");
       }
+      assert.equal(hookOversizeStdin.stdinDestroyed, true);
 
       // 7. Invalid query args & --settings-hash outside --dry-run fail fast without creating state
       const savedStateForCli = process.env.EMBERCLINE_STATE_FILE;
@@ -2749,8 +2805,14 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       const lockId = acquireStateLock(lockTestPath);
       assert.equal(existsSync(lockTestPath), true);
       // Simulate another process replacing the lock file with a new inode
-      rmSync(lockTestPath);
-      writeFileSync(lockTestPath, "999999\n", "utf8");
+      // Create a distinct file before replacing so ext4 cannot immediately reuse lockId.ino
+      const replacementLockPath = join(
+        tmpRoot,
+        "lock-test",
+        "state.json.lock.replacement",
+      );
+      writeFileSync(replacementLockPath, "999999\n", "utf8");
+      renameSync(replacementLockPath, lockTestPath);
       const replacementStat = statSync(lockTestPath);
       assert.notEqual(replacementStat.ino, lockId.ino);
       // releaseStateLock with old identity must NOT delete the replacement lock
@@ -2904,7 +2966,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       assert.ok(hookCmd.startsWith("node '"));
       assert.ok(hookCmd.endsWith("' --hook"));
 
-      // Execute the generated command through /bin/sh -c and verify no injection occurred
+      // Execute the generated command through /bin/sh -c and verify end-to-end --hook execution and zero injection
       const execHook = await runShell(["-c", hookCmd], {
         input: "{}",
         env: {
@@ -2914,6 +2976,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       });
       assert.equal(execHook.status, 0);
       assert.equal(execHook.stdout, "{}\n");
+      assert.equal(execHook.stderr, "");
       assert.equal(existsSync(pwnMarker), false);
     } finally {
       server.close();
