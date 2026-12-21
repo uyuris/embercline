@@ -1,11 +1,3 @@
-export const ALLOWED_BASE_MODELS = [
-  "gemini-4-neon",
-  "gemini-4-carbon",
-  "gemini-4-hydrogen-tiered",
-  "gemini-helium",
-] as const;
-export type AllowedBaseModel = (typeof ALLOWED_BASE_MODELS)[number];
-
 export const READ_RATIO_BANDS = [
   "0",
   "1_25",
@@ -27,7 +19,7 @@ export interface ObservationInput {
 }
 
 export interface NormalizedObservation {
-  model: AllowedBaseModel;
+  model: string;
   region: CoarseRegion;
   route: string;
   read_ratio_band: ReadRatioBand;
@@ -39,7 +31,7 @@ export interface NormalizedObservation {
 export interface WeatherQuery {
   resolution_minutes: number;
   window_minutes: number;
-  model?: AllowedBaseModel;
+  model?: string;
   region?: CoarseRegion;
   route?: string;
 }
@@ -58,7 +50,7 @@ export interface WeatherBucket {
 }
 
 export interface WeatherSeries {
-  model: AllowedBaseModel;
+  model: string;
   region: CoarseRegion;
   route: string;
   total_samples: number;
@@ -70,11 +62,11 @@ export interface WeatherSnapshot {
   window_minutes: number;
   resolution_minutes: number;
   filters: {
-    model: AllowedBaseModel | null;
+    model: string | null;
     region: CoarseRegion | null;
     route: string | null;
   };
-  available_models: AllowedBaseModel[];
+  available_models: string[];
   available_regions: CoarseRegion[];
   available_routes: string[];
   total_samples: number;
@@ -85,7 +77,7 @@ export interface WeatherSnapshot {
 
 export interface ObservationResponse {
   accepted: true;
-  normalized_model: AllowedBaseModel;
+  normalized_model: string;
   region: CoarseRegion;
   snapshot: WeatherSnapshot;
 }
@@ -97,6 +89,12 @@ export interface CircuitBreakerOpenBody {
   retry_after_seconds: number;
 }
 
+export interface RateLimitExceededBody {
+  error: "rate_limit_exceeded";
+  message: string;
+  retry_after_seconds: number;
+}
+
 export interface ApiErrorBody {
   error: string;
   message: string;
@@ -105,4 +103,5 @@ export interface ApiErrorBody {
 export interface Env {
   ASSETS?: Fetcher;
   WEATHER_DO?: DurableObjectNamespace;
+  EMBERCLINE_MIN_SERIES_SAMPLES?: string;
 }

@@ -3,6 +3,12 @@
   "version": "0.1.0",
   "private": true,
   "description": "Prompt-cache hit-rate statistics and CLI/API for agy (Antigravity CLI).",
+  "license": "MIT",
+  "homepage": "https://embercline.uyuris.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/uyuris/embercline.git"
+  },
   "type": "module",
   "packageManager": "pnpm@11.6.0",
   "engines": {
@@ -12,7 +18,7 @@
     "format": "biome format --write .",
     "lint": "biome check .",
     "typecheck": "tsc --noEmit",
-    "build": "vite build && WRANGLER_SEND_METRICS=false WRANGLER_HIDE_BANNER=true wrangler deploy --dry-run --outdir .wrangler/dry-run",
+    "build": "vite build && node --input-type=module -e \"import { spawnSync } from 'node:child_process'; const r = spawnSync('wrangler', ['deploy', '--dry-run', '--outdir', '.wrangler/dry-run'], { stdio: 'inherit', shell: process.platform === 'win32', env: { ...process.env, WRANGLER_SEND_METRICS: 'false', WRANGLER_HIDE_BANNER: 'true' } }); if (r.error) throw r.error; process.exit(r.status ?? 1);\"",
     "test": "node --test tests/permanent.test.ts",
     "dev:web": "vite",
     "dev:worker": "wrangler dev"

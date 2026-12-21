@@ -20,6 +20,8 @@ export interface Messages {
   readonly errorLabel: string;
   readonly loadingLabel: string;
   readonly emptyLabel: string;
+  readonly formatInitialError: (status: number | null) => string;
+  readonly formatRefreshError: (status: number | null) => string;
   readonly formatResolution: (minutes: ResolutionMinutes) => string;
   readonly formatGapRange: (startMin: number, endMin: number) => string;
   readonly formatSampleCount: (count: number) => string;
@@ -47,6 +49,16 @@ const EN_MESSAGES: Messages = {
   errorLabel: "Fetch failed",
   loadingLabel: "Loading",
   emptyLabel: "No observations",
+  formatInitialError(status: number | null): string {
+    return status === null
+      ? "Failed to load data"
+      : `Failed to load data (HTTP ${status})`;
+  },
+  formatRefreshError(status: number | null): string {
+    return status === null
+      ? "Refresh failed"
+      : `Refresh failed (HTTP ${status})`;
+  },
   formatResolution(minutes: ResolutionMinutes): string {
     return `${minutes}m`;
   },
@@ -80,6 +92,14 @@ const JA_MESSAGES: Messages = {
   errorLabel: "取得失敗",
   loadingLabel: "取得中",
   emptyLabel: "観測データなし",
+  formatInitialError(status: number | null): string {
+    return status === null
+      ? "データの取得に失敗しました"
+      : `データの取得に失敗しました (HTTP ${status})`;
+  },
+  formatRefreshError(status: number | null): string {
+    return status === null ? "更新失敗" : `更新失敗 (HTTP ${status})`;
+  },
   formatResolution(minutes: ResolutionMinutes): string {
     return `${minutes}分`;
   },

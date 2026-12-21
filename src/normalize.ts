@@ -1,6 +1,4 @@
 import {
-  ALLOWED_BASE_MODELS,
-  type AllowedBaseModel,
   COARSE_REGIONS,
   type CoarseRegion,
   type NormalizedObservation,
@@ -9,19 +7,35 @@ import {
   type WeatherQuery,
 } from "./types.ts";
 
-const EFFORT_SUFFIX_RE = /-(minimal|low|medium|high|xhigh)$/;
-const ROUTE_RE = /^[a-z0-9][a-z0-9._-]{1,31}$/;
+export const EFFORT_SUFFIX_RE = /-(minimal|low|medium|high|xhigh)$/;
+export const BASE_MODEL_RE = /^[a-z0-9][a-z0-9._-]{0,62}[a-z0-9]$/;
+export const ROUTE_RE = /^[a-z0-9][a-z0-9._-]{1,31}$/;
 const UNSIGNED_INT_RE = /^\d+$/;
 
-const ALLOWED_BASE_MODEL_SET: ReadonlySet<string> = new Set(
-  ALLOWED_BASE_MODELS,
-);
+const ALLOWED_POST_BODY_KEYS: ReadonlySet<string> = new Set([
+  "observation",
+  "query",
+]);
 const ALLOWED_OBSERVATION_KEYS: ReadonlySet<string> = new Set([
   "model",
   "route",
   "gap_seconds",
   "cache_hit",
   "read_ratio_band",
+]);
+const ALLOWED_JSON_QUERY_KEYS: ReadonlySet<string> = new Set([
+  "resolution_minutes",
+  "window_minutes",
+  "model",
+  "region",
+  "route",
+]);
+const ALLOWED_SEARCH_PARAM_KEYS: ReadonlySet<string> = new Set([
+  "resolution",
+  "window",
+  "model",
+  "region",
+  "route",
 ]);
 const READ_RATIO_BAND_SET: ReadonlySet<string> = new Set(READ_RATIO_BANDS);
 const COARSE_REGION_SET: ReadonlySet<string> = new Set(COARSE_REGIONS);
@@ -39,17 +53,17 @@ export class ValidationError extends Error {
   }
 }
 
-export function normalizeBaseModel(raw: unknown): AllowedBaseModel {
+export function normalizeBaseModel(raw: unknown): string {
   if (typeof raw !== "string") {
     throw new ValidationError("model must be a non-empty string");
   }
   const normalized = raw.trim().toLowerCase().replace(EFFORT_SUFFIX_RE, "");
-  if (!ALLOWED_BASE_MODEL_SET.has(normalized)) {
+  if (!BASE_MODEL_RE.test(normalized)) {
     throw new ValidationError(
-      `model must be one of: ${ALLOWED_BASE_MODELS.join(", ")}`,
+      "model must match /^[a-z0-9][a-z0-9._-]{0,62}[a-z0-9]$/",
     );
   }
-  return normalized as AllowedBaseModel;
+  return normalized;
 }
 
 export function resolveCoarseRegion(cfContinent?: unknown): CoarseRegion {
@@ -175,6 +189,21 @@ export function validateObservationInput(
   };
 }
 
+export function validateObservationRequestBody(
+  raw: unknown,
+  cfContinent?: unknown,
+): { observation: NormalizedObservation; query: WeatherQuery } {
+  const obj = assertPlainObject(raw, "Request body");
+  for (const key of Object.keys(obj)) {
+    if (!ALLOWED_POST_BODY_KEYS.has(key)) {
+      throw new ValidationError(`unknown request field: ${key}`);
+    }
+  }
+  const observation = validateObservationInput(obj.observation, cfContinent);
+  const query = validateWeatherQueryFromJson(obj.query);
+  return { observation, query };
+}
+
 export function validateWeatherQueryFromJson(raw: unknown): WeatherQuery {
   if (raw === undefined) {
     return {
@@ -183,6 +212,11 @@ export function validateWeatherQueryFromJson(raw: unknown): WeatherQuery {
     };
   }
   const obj = assertPlainObject(raw, "query");
+  for (const key of Object.keys(obj)) {
+    if (!ALLOWED_JSON_QUERY_KEYS.has(key)) {
+      throw new ValidationError(`unknown query field: ${key}`);
+    }
+  }
   const resolutionMinutes =
     obj.resolution_minutes === undefined
       ? DEFAULT_RESOLUTION_MINUTES
@@ -217,6 +251,11 @@ export function validateWeatherQueryFromJson(raw: unknown): WeatherQuery {
 export function validateWeatherQueryFromSearchParams(
   params: URLSearchParams,
 ): WeatherQuery {
+  for (const key of params.keys()) {
+    if (!ALLOWED_SEARCH_PARAM_KEYS.has(key)) {
+      throw new ValidationError(`unknown query parameter: ${key}`);
+    }
+  }
   const resolutionRaw = params.get("resolution");
   const windowRaw = params.get("window");
   const modelRaw = params.get("model");

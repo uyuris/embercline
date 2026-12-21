@@ -1,12 +1,20 @@
 import { buildCircuitBreakerResponse } from "./circuit-breaker.ts";
 import {
   buildWeatherSnapshot,
+  CardinalityLimitError,
   createEmptyRingSlots,
+  type InternalRingPayload,
+  isValidSlotCounts,
+  MAX_ACTIVE_MODELS,
+  MAX_ACTIVE_ROUTES,
+  MAX_KEYS_PER_SLOT,
+  parseMinSeriesSamples,
   RING_SLOT_COUNT,
   type RingSlot,
   recordRingObservation,
 } from "./ring-aggregator.ts";
 import type {
+  Env,
   NormalizedObservation,
   ObservationResponse,
   WeatherQuery,
@@ -15,11 +23,16 @@ import type {
 
 export const DAILY_REQUEST_CAP = 500_000;
 export const MONTHLY_REQUEST_CAP = 15_000_000;
+export const ALARM_FLUSH_DELAY_MS = 15_000;
 export { RING_SLOT_COUNT };
 
 export interface WeatherDOOptions {
   dailyRequestCap?: number;
   monthlyRequestCap?: number;
+  minSeriesSamples?: number;
+  maxActiveModels?: number;
+  maxActiveRoutes?: number;
+  maxKeysPerSlot?: number;
   now?: () => number;
 }
 
@@ -52,10 +65,6 @@ interface ObservePayload {
   query: WeatherQuery;
 }
 
-interface WeatherPayload {
-  query: WeatherQuery;
-}
-
 function getUtcDay(nowMs: number): string {
   return new Date(nowMs).toISOString().slice(0, 10);
 }
@@ -81,10 +90,31 @@ function validatePositiveCap(value: number, name: string): number {
   return value;
 }
 
+function internalErrorResponse(): Response {
+  return new Response(
+    JSON.stringify({
+      error: "internal_error",
+      message: "Internal server error",
+    }),
+    {
+      status: 500,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "Access-Control-Allow-Origin": "*",
+      },
+    },
+  );
+}
+
 export class EmberclineWeatherDO {
   private readonly state: DurableObjectState;
   private readonly dailyRequestCap: number;
   private readonly monthlyRequestCap: number;
+  private readonly minSeriesSamples: number;
+  private readonly maxActiveModels: number;
+  private readonly maxActiveRoutes: number;
+  private readonly maxKeysPerSlot: number;
   private readonly now: () => number;
 
   private initialized = false;
@@ -96,7 +126,7 @@ export class EmberclineWeatherDO {
 
   constructor(
     state: DurableObjectState,
-    _env?: unknown,
+    env?: Env,
     options?: WeatherDOOptions,
   ) {
     this.state = state;
@@ -107,6 +137,22 @@ export class EmberclineWeatherDO {
     this.monthlyRequestCap = validatePositiveCap(
       options?.monthlyRequestCap ?? MONTHLY_REQUEST_CAP,
       "monthlyRequestCap",
+    );
+    this.minSeriesSamples =
+      options?.minSeriesSamples !== undefined
+        ? validatePositiveCap(options.minSeriesSamples, "minSeriesSamples")
+        : parseMinSeriesSamples(env?.EMBERCLINE_MIN_SERIES_SAMPLES);
+    this.maxActiveModels = validatePositiveCap(
+      options?.maxActiveModels ?? MAX_ACTIVE_MODELS,
+      "maxActiveModels",
+    );
+    this.maxActiveRoutes = validatePositiveCap(
+      options?.maxActiveRoutes ?? MAX_ACTIVE_ROUTES,
+      "maxActiveRoutes",
+    );
+    this.maxKeysPerSlot = validatePositiveCap(
+      options?.maxKeysPerSlot ?? MAX_KEYS_PER_SLOT,
+      "maxKeysPerSlot",
     );
     this.now = options?.now ?? Date.now;
 
@@ -151,16 +197,32 @@ export class EmberclineWeatherDO {
       .toArray();
     for (const row of slotRows) {
       const slotIndex = Number(row.slot);
-      if (slotIndex >= 0 && slotIndex < RING_SLOT_COUNT) {
-        const parsed = JSON.parse(String(row.payload)) as Record<
-          string,
-          [number, number]
-        >;
-        this.slots[slotIndex] = {
-          minuteEpoch: Number(row.minute_epoch),
-          counts: parsed,
-        };
+      if (slotIndex < 0 || slotIndex >= RING_SLOT_COUNT) {
+        continue;
       }
+      const minuteEpoch = Number(row.minute_epoch);
+      if (!Number.isInteger(minuteEpoch)) {
+        sql.exec("DELETE FROM ring_slots WHERE slot = ?", slotIndex);
+        this.slots[slotIndex] = null;
+        continue;
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(String(row.payload));
+      } catch {
+        sql.exec("DELETE FROM ring_slots WHERE slot = ?", slotIndex);
+        this.slots[slotIndex] = null;
+        continue;
+      }
+      if (!isValidSlotCounts(parsed)) {
+        sql.exec("DELETE FROM ring_slots WHERE slot = ?", slotIndex);
+        this.slots[slotIndex] = null;
+        continue;
+      }
+      this.slots[slotIndex] = {
+        minuteEpoch,
+        counts: parsed,
+      };
     }
 
     const circuitRows = sql
@@ -196,10 +258,7 @@ export class EmberclineWeatherDO {
     this.circuitDirty = false;
   }
 
-  private maybeFlushCheckpoint(currentMinute: number): void {
-    if (this.lastFlushMinute >= currentMinute) {
-      return;
-    }
+  private flushDirtyToSqlite(currentMinute: number): void {
     if (this.dirtySlots.size === 0 && !this.circuitDirty) {
       return;
     }
@@ -207,7 +266,8 @@ export class EmberclineWeatherDO {
     const sql = this.state.storage.sql;
     for (const slotIndex of this.dirtySlots) {
       const slot = this.slots[slotIndex];
-      if (!slot) {
+      if (!slot || Object.keys(slot.counts).length === 0) {
+        sql.exec("DELETE FROM ring_slots WHERE slot = ?", slotIndex);
         continue;
       }
       sql.exec(
@@ -224,7 +284,30 @@ export class EmberclineWeatherDO {
       this.persistCircuitState();
     }
 
-    this.lastFlushMinute = currentMinute;
+    this.lastFlushMinute = Math.max(this.lastFlushMinute, currentMinute);
+  }
+
+  private async maybeFlushCheckpoint(
+    currentMinute: number,
+    nowMs: number,
+  ): Promise<void> {
+    if (this.dirtySlots.size === 0 && !this.circuitDirty) {
+      return;
+    }
+    if (this.lastFlushMinute < currentMinute) {
+      this.flushDirtyToSqlite(currentMinute);
+      return;
+    }
+    const existingAlarm = await this.state.storage.getAlarm();
+    if (existingAlarm === null) {
+      await this.state.storage.setAlarm(nowMs + ALARM_FLUSH_DELAY_MS);
+    }
+  }
+
+  async alarm(): Promise<void> {
+    this.ensureInitialized();
+    const currentMinute = Math.floor(this.now() / 60_000);
+    this.flushDirtyToSqlite(currentMinute);
   }
 
   private consumeRequestBudget(nowMs: number): Response | null {
@@ -277,65 +360,112 @@ export class EmberclineWeatherDO {
     obs: NormalizedObservation,
     currentMinute: number,
   ): void {
-    const slotIndex = recordRingObservation(this.slots, obs, currentMinute);
-    this.dirtySlots.add(slotIndex);
+    recordRingObservation(this.slots, obs, currentMinute, {
+      minSeriesSamples: this.minSeriesSamples,
+      maxActiveModels: this.maxActiveModels,
+      maxActiveRoutes: this.maxActiveRoutes,
+      maxKeysPerSlot: this.maxKeysPerSlot,
+      onSlotMutated: (mutatedSlotIndex) => {
+        this.dirtySlots.add(mutatedSlotIndex);
+      },
+    });
   }
 
   private buildSnapshot(query: WeatherQuery, nowMs: number): WeatherSnapshot {
-    return buildWeatherSnapshot(this.slots, query, nowMs);
+    return buildWeatherSnapshot(this.slots, query, nowMs, {
+      minSeriesSamples: this.minSeriesSamples,
+    });
+  }
+
+  private buildActiveRingPayload(
+    currentMinute: number,
+    nowMs: number,
+  ): InternalRingPayload {
+    const minRingMinute = currentMinute - (RING_SLOT_COUNT - 1);
+    const activeSlots: RingSlot[] = [];
+    for (const slot of this.slots) {
+      if (
+        slot &&
+        slot.minuteEpoch >= minRingMinute &&
+        slot.minuteEpoch <= currentMinute
+      ) {
+        activeSlots.push(slot);
+      }
+    }
+    return {
+      generated_at_ms: nowMs,
+      slots: activeSlots,
+    };
   }
 
   async fetch(request: Request): Promise<Response> {
-    this.ensureInitialized();
-    const url = new URL(request.url);
-    const nowMs = this.now();
-    const currentMinute = Math.floor(nowMs / 60_000);
+    try {
+      this.ensureInitialized();
+      const url = new URL(request.url);
+      const nowMs = this.now();
+      const currentMinute = Math.floor(nowMs / 60_000);
 
-    if (request.method === "GET" && url.pathname === "/health") {
-      return Response.json({ ok: true, id: this.state.id.toString() });
-    }
-
-    if (request.method === "POST" && url.pathname === "/observe") {
-      const blocked = this.consumeRequestBudget(nowMs);
-      if (blocked) {
-        return blocked;
+      if (request.method === "GET" && url.pathname === "/health") {
+        return Response.json({ ok: true, id: this.state.id.toString() });
       }
 
-      const payload = (await request.json()) as ObservePayload;
-      this.recordObservation(payload.observation, currentMinute);
-      this.maybeFlushCheckpoint(currentMinute);
+      if (request.method === "POST" && url.pathname === "/observe") {
+        const blocked = this.consumeRequestBudget(nowMs);
+        if (blocked) {
+          return blocked;
+        }
 
-      const snapshot = this.buildSnapshot(payload.query, nowMs);
-      const responseBody: ObservationResponse = {
-        accepted: true,
-        normalized_model: payload.observation.model,
-        region: payload.observation.region,
-        snapshot,
-      };
-      return Response.json(responseBody, {
-        status: 200,
-        headers: { "Cache-Control": "no-store" },
-      });
-    }
+        const payload = (await request.json()) as ObservePayload;
+        try {
+          this.recordObservation(payload.observation, currentMinute);
+        } catch (err) {
+          if (err instanceof CardinalityLimitError) {
+            await this.maybeFlushCheckpoint(currentMinute, nowMs);
+            return Response.json(
+              { error: err.code, message: err.message },
+              {
+                status: err.status,
+                headers: { "Cache-Control": "no-store" },
+              },
+            );
+          }
+          throw err;
+        }
+        await this.maybeFlushCheckpoint(currentMinute, nowMs);
 
-    if (request.method === "POST" && url.pathname === "/weather") {
-      const blocked = this.consumeRequestBudget(nowMs);
-      if (blocked) {
-        return blocked;
+        const snapshot = this.buildSnapshot(payload.query, nowMs);
+        const responseBody: ObservationResponse = {
+          accepted: true,
+          normalized_model: payload.observation.model,
+          region: payload.observation.region,
+          snapshot,
+        };
+        return Response.json(responseBody, {
+          status: 200,
+          headers: { "Cache-Control": "no-store" },
+        });
       }
 
-      const payload = (await request.json()) as WeatherPayload;
-      this.maybeFlushCheckpoint(currentMinute);
+      if (request.method === "GET" && url.pathname === "/internal/ring") {
+        const blocked = this.consumeRequestBudget(nowMs);
+        if (blocked) {
+          return blocked;
+        }
 
-      const snapshot = this.buildSnapshot(payload.query, nowMs);
-      return Response.json(snapshot, {
-        status: 200,
-      });
+        await this.maybeFlushCheckpoint(currentMinute, nowMs);
+        const ringPayload = this.buildActiveRingPayload(currentMinute, nowMs);
+        return Response.json(ringPayload, {
+          status: 200,
+          headers: { "Cache-Control": "no-store" },
+        });
+      }
+
+      return Response.json(
+        { error: "not_found", message: "Unknown DO endpoint" },
+        { status: 404 },
+      );
+    } catch {
+      return internalErrorResponse();
     }
-
-    return Response.json(
-      { error: "not_found", message: "Unknown DO endpoint" },
-      { status: 404 },
-    );
   }
 }

@@ -307,11 +307,18 @@ body {
 .meta-info {
   display: inline-flex;
   align-items: center;
-  gap: var(--space-3);
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-3);
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.meta-samples,
+.meta-time {
   white-space: nowrap;
 }
 
@@ -320,6 +327,26 @@ body {
   transition:
     color var(--dur-med) var(--ease-out),
     opacity var(--dur-med) var(--ease-out);
+}
+
+.meta-refresh-error {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--error-fg);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
+.meta-refresh-error[hidden] {
+  display: none;
+}
+
+.icon-inline-error {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
 }
 
 .meta-time.is-updated {

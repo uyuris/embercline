@@ -5,19 +5,24 @@ usage() {
   cat <<'EOF'
 Usage:
   sh client/install.sh --url <EMBERCLINE_URL> [--no-hook]
+  sh client/install.sh --uninstall
   curl -fsSL "<EMBERCLINE_URL>/install.sh" | sh -s -- --url "<EMBERCLINE_URL>" [--no-hook]
 
 Options:
   --url <url>   Server base URL (or set EMBERCLINE_URL)
   --no-hook     Install CLI scripts and config.json only; do not modify hooks.json
-                (to remove an existing hook, delete hooks.embercline in hooks.json)
+  --uninstall   Remove installed scripts, config, state, and hooks.embercline (does not require --url)
   -h, --help    Show this help and exit 0
 
-Paths written:
+Paths:
   1. ~/.local/share/embercline/{filter.mjs,embercline-hook.mjs}  (EMBERCLINE_INSTALL_DIR)
   2. ~/.config/embercline/config.json                            (EMBERCLINE_CONFIG_FILE)
-  3. ~/.gemini/config/hooks.json (hooks.embercline Stop hook,    (AGY_HOOKS_FILE)
-     runs background observation send on each agy turn; skipped with --no-hook)
+  3. ~/.gemini/config/hooks.json                                 (AGY_HOOKS_FILE, skipped with --no-hook)
+  4. ~/.local/state/embercline/state.json                        (EMBERCLINE_STATE_FILE, created at runtime)
+
+Uninstall:
+  sh client/install.sh --uninstall
+  (or remove the 4 paths and hooks.embercline in hooks.json manually)
 
 Environment overrides:
   EMBERCLINE_URL, EMBERCLINE_INSTALL_DIR, EMBERCLINE_CONFIG_FILE,
@@ -27,6 +32,7 @@ EOF
 
 URL="${EMBERCLINE_URL:-}"
 NO_HOOK=0
+UNINSTALL=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --url)
@@ -46,6 +52,10 @@ while [ "$#" -gt 0 ]; do
       NO_HOOK=1
       shift 1
       ;;
+    --uninstall)
+      UNINSTALL=1
+      shift 1
+      ;;
     -h|--help)
       usage
       exit 0
@@ -57,6 +67,61 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+
+if [ "$UNINSTALL" -eq 1 ]; then
+  if [ -z "${EMBERCLINE_INSTALL_DIR:-}" ] || [ -z "${EMBERCLINE_CONFIG_FILE:-}" ] || [ -z "${EMBERCLINE_STATE_FILE:-}" ] || [ -z "${AGY_HOOKS_FILE:-}" ]; then
+    if [ -z "${HOME:-}" ]; then
+      echo "embercline-install: HOME is not set" >&2
+      exit 1
+    fi
+  fi
+
+  INSTALL_DIR="${EMBERCLINE_INSTALL_DIR:-$HOME/.local/share/embercline}"
+  CONFIG_FILE="${EMBERCLINE_CONFIG_FILE:-$HOME/.config/embercline/config.json}"
+  STATE_FILE="${EMBERCLINE_STATE_FILE:-$HOME/.local/state/embercline/state.json}"
+  HOOKS_FILE="${AGY_HOOKS_FILE:-$HOME/.gemini/config/hooks.json}"
+
+  rm -f "$INSTALL_DIR/filter.mjs" "$INSTALL_DIR/embercline-hook.mjs"
+  rmdir "$INSTALL_DIR" 2>/dev/null || true
+
+  rm -f "$CONFIG_FILE"
+  rmdir "$(dirname -- "$CONFIG_FILE")" 2>/dev/null || true
+
+  rm -f "$STATE_FILE" "${STATE_FILE}.lock"
+  rmdir "$(dirname -- "$STATE_FILE")" 2>/dev/null || true
+
+  if [ -f "$HOOKS_FILE" ]; then
+    if ! command -v node >/dev/null 2>&1; then
+      echo "embercline-install: node is required to remove hooks.embercline from $HOOKS_FILE" >&2
+      exit 1
+    fi
+    EMBERCLINE_HOOKS_FILE="$HOOKS_FILE" node -e '
+const fs = require("node:fs");
+const hooksFile = process.env.EMBERCLINE_HOOKS_FILE;
+const raw = fs.readFileSync(hooksFile, "utf8");
+if (raw.trim().length === 0) {
+  process.exit(0);
+}
+const parsed = JSON.parse(raw);
+if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+  throw new Error(`Existing hooks file is not a JSON object: ${hooksFile}`);
+}
+if (!Object.prototype.hasOwnProperty.call(parsed, "embercline")) {
+  process.exit(0);
+}
+delete parsed.embercline;
+const tmpPath = `${hooksFile}.${process.pid}.tmp`;
+fs.writeFileSync(tmpPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
+fs.renameSync(tmpPath, hooksFile);
+'
+  fi
+
+  echo "embercline-install: removed client scripts from $INSTALL_DIR"
+  echo "embercline-install: removed config $CONFIG_FILE"
+  echo "embercline-install: removed state $STATE_FILE"
+  echo "embercline-install: removed hooks.embercline from $HOOKS_FILE (if present)"
+  exit 0
+fi
 
 if [ -z "$URL" ]; then
   echo "embercline-install: EMBERCLINE_URL is required (pass --url <URL> or set EMBERCLINE_URL)" >&2

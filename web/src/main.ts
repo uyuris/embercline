@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 import "./styles.css";
 import {
   aggregateModelHeatmaps,
@@ -21,13 +22,77 @@ import {
 } from "./types";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
-const GITHUB_REPO_URL = "https://github.com/uyuris/embercline";
+const RAW_GITHUB_REPO_URL: string | undefined = import.meta.env
+  .VITE_GITHUB_REPO_URL;
+const GITHUB_REPO_URL = (
+  RAW_GITHUB_REPO_URL ?? "https://github.com/uyuris/embercline"
+).trim();
 const AUTO_REFRESH_INTERVAL_MS = 60_000;
+const MAX_RETRY_AFTER_INTERVAL_MS = 3_600_000;
 const VISIBILITY_REFRESH_MIN_AGE_MS = 20_000;
 const MIN_MANUAL_LOADING_MS = 580;
 const UPDATED_FLASH_MS = 600;
 
 type FetchTrigger = "initial" | "manual" | "auto";
+
+interface FetchErrorState {
+  readonly status: number | null;
+}
+
+class HttpResponseError extends Error {
+  readonly status: number;
+  readonly retryAfterSeconds: number | null;
+
+  constructor(status: number, retryAfterSeconds: number | null) {
+    super(`HTTP ${status}`);
+    this.name = "HttpResponseError";
+    this.status = status;
+    this.retryAfterSeconds = retryAfterSeconds;
+  }
+}
+
+async function parseRetryAfterSeconds(
+  response: Response,
+): Promise<number | null> {
+  const header = response.headers.get("Retry-After");
+  if (header !== null) {
+    const trimmed = header.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number.parseInt(trimmed, 10);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        return parsed;
+      }
+    }
+  }
+  try {
+    const body: unknown = await response.json();
+    if (typeof body === "object" && body !== null && !Array.isArray(body)) {
+      const candidate = (body as Record<string, unknown>).retry_after_seconds;
+      if (
+        typeof candidate === "number" &&
+        Number.isFinite(candidate) &&
+        candidate > 0
+      ) {
+        return candidate;
+      }
+    }
+  } catch {
+    // Non-JSON error bodies simply omit retry_after_seconds.
+  }
+  return null;
+}
+
+function computeAutoRefreshIntervalMs(
+  retryAfterSeconds: number | null,
+): number {
+  if (retryAfterSeconds === null) {
+    return AUTO_REFRESH_INTERVAL_MS;
+  }
+  return Math.max(
+    AUTO_REFRESH_INTERVAL_MS,
+    Math.min(Math.ceil(retryAfterSeconds) * 1000, MAX_RETRY_AFTER_INTERVAL_MS),
+  );
+}
 
 interface PopoverContext {
   readonly anchor: HTMLElement;
@@ -149,8 +214,8 @@ function createEmptyIcon(): SVGSVGElement {
   ]);
 }
 
-function createErrorIcon(): SVGSVGElement {
-  return createSvg("0 0 24 24", "icon-state", [
+function createErrorIcon(className = "icon-state"): SVGSVGElement {
+  return createSvg("0 0 24 24", className, [
     {
       tag: "path",
       attrs: {
@@ -190,9 +255,12 @@ class EmberclineHeatmapApp {
   private resolution: ResolutionMinutes = DEFAULT_RESOLUTION;
   private viewState: ViewState = { kind: "loading" };
   private lastSnapshot: WeatherSnapshot | null = null;
+  private initialFetchError: FetchErrorState | null = null;
+  private refreshError: FetchErrorState | null = null;
   private resolutionInvalid = false;
   private fetchController: AbortController | null = null;
   private autoRefreshTimer: number | null = null;
+  private autoRefreshIntervalMs = AUTO_REFRESH_INTERVAL_MS;
   private lastFetchAtMs: number | null = null;
   private loadingHoldTimer: number | null = null;
   private updatedFlashTimer: number | null = null;
@@ -207,7 +275,7 @@ class EmberclineHeatmapApp {
   private langEnBtn!: HTMLButtonElement;
   private langJaBtn!: HTMLButtonElement;
   private refreshBtn!: HTMLButtonElement;
-  private githubLinkEl!: HTMLAnchorElement;
+  private githubLinkEl: HTMLAnchorElement | null = null;
   private premiseEl!: HTMLParagraphElement;
 
   // Controls & legend bar
@@ -216,6 +284,8 @@ class EmberclineHeatmapApp {
   private legendNoDataLabelEl!: HTMLSpanElement;
   private totalSamplesEl!: HTMLSpanElement;
   private timeEl!: HTMLSpanElement;
+  private refreshErrorEl!: HTMLSpanElement;
+  private refreshErrorTextEl!: HTMLSpanElement;
 
   // Heatmap list
   private modelsStackEl!: HTMLElement;
@@ -311,14 +381,16 @@ class EmberclineHeatmapApp {
       void this.fetchWeather("manual");
     });
 
-    this.githubLinkEl = document.createElement("a");
-    this.githubLinkEl.className = "icon-btn";
-    this.githubLinkEl.href = GITHUB_REPO_URL;
-    this.githubLinkEl.target = "_blank";
-    this.githubLinkEl.rel = "noopener noreferrer";
-    this.githubLinkEl.appendChild(createGithubIcon());
-
-    appendNodes(controls, this.langGroupEl, this.refreshBtn, this.githubLinkEl);
+    appendNodes(controls, this.langGroupEl, this.refreshBtn);
+    if (GITHUB_REPO_URL !== "") {
+      this.githubLinkEl = document.createElement("a");
+      this.githubLinkEl.className = "icon-btn";
+      this.githubLinkEl.href = GITHUB_REPO_URL;
+      this.githubLinkEl.target = "_blank";
+      this.githubLinkEl.rel = "noopener noreferrer";
+      this.githubLinkEl.appendChild(createGithubIcon());
+      controls.appendChild(this.githubLinkEl);
+    }
     appendNodes(headerTop, brand, controls);
 
     this.premiseEl = document.createElement("p");
@@ -386,7 +458,20 @@ class EmberclineHeatmapApp {
     this.timeEl.className = "meta-time";
     this.timeEl.textContent = "--:--:-- UTC";
 
-    appendNodes(meta, this.totalSamplesEl, this.timeEl);
+    this.refreshErrorEl = document.createElement("span");
+    this.refreshErrorEl.className = "meta-refresh-error";
+    this.refreshErrorEl.setAttribute("role", "status");
+    this.refreshErrorEl.setAttribute("aria-live", "polite");
+    this.refreshErrorEl.hidden = true;
+    this.refreshErrorTextEl = document.createElement("span");
+    this.refreshErrorTextEl.className = "meta-refresh-error-text";
+    appendNodes(
+      this.refreshErrorEl,
+      createErrorIcon("icon-inline-error"),
+      this.refreshErrorTextEl,
+    );
+
+    appendNodes(meta, this.totalSamplesEl, this.timeEl, this.refreshErrorEl);
     appendNodes(toolbar, resolutionControl, legend, meta);
 
     // Main content
@@ -554,7 +639,7 @@ class EmberclineHeatmapApp {
         return;
       }
       void this.fetchWeather("auto");
-    }, AUTO_REFRESH_INTERVAL_MS);
+    }, this.autoRefreshIntervalMs);
   }
 
   private clearLoadingHoldTimer(): void {
@@ -632,7 +717,9 @@ class EmberclineHeatmapApp {
     this.langJaBtn.setAttribute("aria-pressed", String(this.locale === "ja"));
 
     this.refreshBtn.setAttribute("aria-label", msg.refreshAria);
-    this.githubLinkEl.setAttribute("aria-label", msg.githubAria);
+    if (this.githubLinkEl !== null) {
+      this.githubLinkEl.setAttribute("aria-label", msg.githubAria);
+    }
     this.resolutionLabelEl.textContent = msg.resolutionLabel;
 
     this.legendNoDataLabelEl.textContent = msg.legendNoData;
@@ -645,6 +732,20 @@ class EmberclineHeatmapApp {
     this.popoverHitLabelEl.textContent = msg.popoverHitRate;
     this.popoverSamplesLabelEl.textContent = msg.popoverSamples;
     this.popoverTrendLabelEl.textContent = msg.popoverTrend;
+    this.renderRefreshError();
+  }
+
+  private renderRefreshError(): void {
+    if (this.refreshError === null) {
+      this.refreshErrorEl.hidden = true;
+      this.refreshErrorTextEl.textContent = "";
+      return;
+    }
+    const msg = MESSAGES[this.locale];
+    this.refreshErrorTextEl.textContent = msg.formatRefreshError(
+      this.refreshError.status,
+    );
+    this.refreshErrorEl.hidden = false;
   }
 
   private renderResolutionControls(): void {
@@ -690,7 +791,10 @@ class EmberclineHeatmapApp {
       panel.appendChild(createErrorIcon());
       const label = document.createElement("p");
       label.className = "state-label";
-      label.textContent = `${msg.errorLabel}: ${this.viewState.detail}`;
+      label.textContent =
+        this.initialFetchError !== null
+          ? msg.formatInitialError(this.initialFetchError.status)
+          : `${msg.errorLabel}: ${this.viewState.detail}`;
       panel.appendChild(label);
       this.modelsStackEl.appendChild(panel);
       return;
@@ -1092,6 +1196,7 @@ class EmberclineHeatmapApp {
     }
 
     if (this.lastSnapshot === null) {
+      this.initialFetchError = null;
       this.viewState = { kind: "loading" };
       this.renderViewState();
     }
@@ -1103,7 +1208,8 @@ class EmberclineHeatmapApp {
         headers: { Accept: "application/json" },
       });
       if (!response.ok) {
-        throw new Error(`HTTP ${response.status}`);
+        const retryAfterSeconds = await parseRetryAfterSeconds(response);
+        throw new HttpResponseError(response.status, retryAfterSeconds);
       }
       const payload: unknown = await response.json();
       const snapshot = parseWeatherSnapshot(payload);
@@ -1112,8 +1218,13 @@ class EmberclineHeatmapApp {
       }
       const hadSnapshot = this.lastSnapshot !== null;
       this.lastSnapshot = snapshot;
+      this.initialFetchError = null;
+      this.refreshError = null;
+      this.autoRefreshIntervalMs = AUTO_REFRESH_INTERVAL_MS;
+      this.scheduleAutoRefresh();
       this.viewState = { kind: "ready", snapshot };
       this.hidePopover();
+      this.renderRefreshError();
       this.renderViewState();
       if (hadSnapshot || trigger === "manual") {
         this.triggerUpdatedFlash();
@@ -1122,10 +1233,23 @@ class EmberclineHeatmapApp {
       if (controller.signal.aborted) {
         return;
       }
-      const detail = err instanceof Error ? err.message : String(err);
-      this.viewState = { kind: "error", detail };
-      this.hidePopover();
-      this.renderViewState();
+      const status = err instanceof HttpResponseError ? err.status : null;
+      const retryAfterSeconds =
+        err instanceof HttpResponseError ? err.retryAfterSeconds : null;
+      this.autoRefreshIntervalMs =
+        computeAutoRefreshIntervalMs(retryAfterSeconds);
+      this.scheduleAutoRefresh();
+      if (this.lastSnapshot === null) {
+        this.initialFetchError = { status };
+        this.refreshError = null;
+        this.viewState = { kind: "error", detail: "" };
+        this.hidePopover();
+        this.renderRefreshError();
+        this.renderViewState();
+      } else {
+        this.refreshError = { status };
+        this.renderRefreshError();
+      }
     } finally {
       if (this.fetchController === controller) {
         this.fetchController = null;

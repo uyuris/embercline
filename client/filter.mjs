@@ -21,16 +21,14 @@ export const SETTINGS_RELATIVE_PATHS = [
   ".gemini/config/mcp_config.json",
 ];
 
-export const ALLOWED_BASE_MODELS = [
-  "gemini-4-neon",
-  "gemini-4-carbon",
-  "gemini-4-hydrogen-tiered",
-  "gemini-helium",
-];
+export const EFFORT_SUFFIX_RE = /-(minimal|low|medium|high|xhigh)$/;
+export const BASE_MODEL_RE = /^[a-z0-9][a-z0-9._-]{0,62}[a-z0-9]$/;
+export const ROUTE_RE = /^[a-z0-9][a-z0-9._-]{1,31}$/;
+export const COARSE_REGIONS = ["APAC", "NAM", "EUR", "OTHER"];
 
 const USER_SETTINGS_CHANGE_TAG = "<USER_SETTINGS_CHANGE>";
-const ALLOWED_BASE_MODEL_SET = new Set(ALLOWED_BASE_MODELS);
-const EFFORT_SUFFIX_RE = /-(minimal|low|medium|high|xhigh)$/;
+const COARSE_REGION_SET = new Set(COARSE_REGIONS);
+const UNSIGNED_INT_RE = /^\d+$/;
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const BRAIN_UUID_RE =
@@ -95,11 +93,12 @@ export function normalizeEndpointUrl(rawUrl) {
 }
 
 /**
- * Normalizes a raw model identifier and checks membership in the 4-model allowlist.
- * @param {string} rawModel
- * @returns {"gemini-4-neon" | "gemini-4-carbon" | "gemini-4-hydrogen-tiered" | "gemini-helium" | null}
+ * Normalizes a raw model identifier by trimming, lowercasing, stripping a single trailing
+ * effort suffix, and validating against BASE_MODEL_RE.
+ * @param {unknown} rawModel
+ * @returns {string | null}
  */
-export function normalizeAllowedBaseModel(rawModel) {
+export function normalizeBaseModel(rawModel) {
   if (typeof rawModel !== "string") {
     return null;
   }
@@ -107,11 +106,93 @@ export function normalizeAllowedBaseModel(rawModel) {
     .trim()
     .toLowerCase()
     .replace(EFFORT_SUFFIX_RE, "");
-  return ALLOWED_BASE_MODEL_SET.has(normalized)
-    ? /** @type {"gemini-4-neon" | "gemini-4-carbon" | "gemini-4-hydrogen-tiered" | "gemini-helium"} */ (
-        normalized
-      )
-    : null;
+  return BASE_MODEL_RE.test(normalized) ? normalized : null;
+}
+
+/**
+ * Parses a strict non-negative integer CLI value within optional bounds.
+ * @param {string} raw
+ * @param {string} flag
+ * @param {number} [min]
+ * @param {number} [max]
+ * @returns {number}
+ */
+export function parseStrictIntArg(raw, flag, min, max) {
+  if (typeof raw !== "string" || !UNSIGNED_INT_RE.test(raw)) {
+    throw new Error(`Invalid integer for ${flag}: ${String(raw)}`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value)) {
+    throw new Error(`Out-of-range integer for ${flag}: ${raw}`);
+  }
+  if (min !== undefined && value < min) {
+    throw new Error(`${flag} must be >= ${min} (got ${value})`);
+  }
+  if (max !== undefined && value > max) {
+    throw new Error(`${flag} must be <= ${max} (got ${value})`);
+  }
+  return value;
+}
+
+/**
+ * Validates and normalizes CLI weather query arguments (`resolution`, `window`, `model`, `region`, `route`).
+ * @param {Record<string, string | undefined>} params
+ * @returns {{
+ *   resolution_minutes?: number,
+ *   window_minutes?: number,
+ *   model?: string,
+ *   region?: "APAC" | "NAM" | "EUR" | "OTHER",
+ *   route?: string,
+ * }}
+ */
+export function validateWeatherQueryParams(params) {
+  /** @type {{
+   *   resolution_minutes?: number,
+   *   window_minutes?: number,
+   *   model?: string,
+   *   region?: "APAC" | "NAM" | "EUR" | "OTHER",
+   *   route?: string,
+   * }} */
+  const query = {};
+  if (params.resolution !== undefined) {
+    query.resolution_minutes = parseStrictIntArg(
+      params.resolution,
+      "--resolution",
+      1,
+      10,
+    );
+  }
+  if (params.window !== undefined) {
+    query.window_minutes = parseStrictIntArg(params.window, "--window", 5, 60);
+  }
+  if (params.model !== undefined) {
+    const normalizedModel = normalizeBaseModel(params.model);
+    if (normalizedModel === null) {
+      throw new Error(
+        `Invalid --model (must match /^[a-z0-9][a-z0-9._-]{0,62}[a-z0-9]$/): ${params.model}`,
+      );
+    }
+    query.model = normalizedModel;
+  }
+  if (params.region !== undefined) {
+    if (!COARSE_REGION_SET.has(params.region)) {
+      throw new Error(
+        `Invalid --region (must be one of: ${COARSE_REGIONS.join(", ")}): ${params.region}`,
+      );
+    }
+    query.region = /** @type {"APAC" | "NAM" | "EUR" | "OTHER"} */ (
+      params.region
+    );
+  }
+  if (params.route !== undefined) {
+    if (!ROUTE_RE.test(params.route)) {
+      throw new Error(
+        `Invalid --route (must match /^[a-z0-9][a-z0-9._-]{1,31}$/): ${params.route}`,
+      );
+    }
+    query.route = params.route;
+  }
+  return query;
 }
 
 /**
@@ -497,7 +578,7 @@ function hasSettingsChangeBetween(settingsSteps, prevStep, currStep) {
 
 /**
  * Evaluates all unprocessed PLANNER_RESPONSE pairs after `cursor.last_step_index`.
- * Applies all 5 self-inflicted cache-miss exclusions, gap bounds (0..3600), and 4-model allowlist.
+ * Applies all 5 self-inflicted cache-miss exclusions, gap bounds (0..3600), and model format validation.
  * Never includes prompt text, file paths, conversation IDs, user IDs, or settings hashes in observations.
  *
  * @param {ReturnType<typeof scanTranscriptTail>} scan
@@ -520,7 +601,7 @@ function hasSettingsChangeBetween(settingsSteps, prevStep, currStep) {
  *     reason: string | null,
  *     payload: {
  *       observation: {
- *         model: "gemini-4-neon" | "gemini-4-carbon" | "gemini-4-hydrogen-tiered" | "gemini-helium",
+ *         model: string,
  *         route: "agy-cli",
  *         gap_seconds: number,
  *         cache_hit: boolean,
@@ -529,11 +610,29 @@ function hasSettingsChangeBetween(settingsSteps, prevStep, currStep) {
  *     } | null,
  *   }>,
  *   observations: Array<{
- *     model: "gemini-4-neon" | "gemini-4-carbon" | "gemini-4-hydrogen-tiered" | "gemini-helium",
+ *     model: string,
  *     route: "agy-cli",
  *     gap_seconds: number,
  *     cache_hit: boolean,
  *     read_ratio_band: "0" | "1_25" | "25_50" | "50_75" | "75_100",
+ *   }>,
+ *   plan: Array<{
+ *     step_index: number,
+ *     cursor: {
+ *       last_step_index: number,
+ *       last_epoch: number,
+ *       last_model: string,
+ *       last_total_tokens: number,
+ *       last_settings_hash: string,
+ *       updated_epoch: number,
+ *     },
+ *     observation: {
+ *       model: string,
+ *       route: "agy-cli",
+ *       gap_seconds: number,
+ *       cache_hit: boolean,
+ *       read_ratio_band: "0" | "1_25" | "25_50" | "50_75" | "75_100",
+ *     } | null,
  *   }>,
  *   nextCursor: {
  *     last_step_index: number,
@@ -566,6 +665,7 @@ export function evaluateTranscriptPairs(scan, options) {
 
   const evaluations = [];
   const observations = [];
+  const plan = [];
 
   for (const curr of scan.responses) {
     if (cursor !== null && curr.step_index <= cursor.last_step_index) {
@@ -604,7 +704,7 @@ export function evaluateTranscriptPairs(scan, options) {
       if (!Number.isInteger(gap) || gap < 0 || gap > MAX_GAP_SECONDS) {
         reason = "gap_out_of_range";
       } else {
-        const baseModel = normalizeAllowedBaseModel(curr.model);
+        const baseModel = normalizeBaseModel(curr.model);
         if (baseModel === null) {
           reason = "unsupported_model";
         } else {
@@ -624,11 +724,26 @@ export function evaluateTranscriptPairs(scan, options) {
       }
     }
 
+    const stepCursor = {
+      last_step_index: curr.step_index,
+      last_epoch: curr.epoch,
+      last_model: curr.model,
+      last_total_tokens: curr.total_tokens,
+      last_settings_hash: currentSettingsHash,
+      updated_epoch: nowEpoch,
+    };
+
     evaluations.push({
       step_index: curr.step_index,
       accepted,
       reason,
       payload: accepted && observation !== null ? { observation } : null,
+    });
+
+    plan.push({
+      step_index: curr.step_index,
+      cursor: stepCursor,
+      observation: accepted ? observation : null,
     });
 
     prev = {
@@ -640,23 +755,7 @@ export function evaluateTranscriptPairs(scan, options) {
     };
   }
 
-  let nextCursor = null;
-  if (scan.responses.length > 0) {
-    const last = scan.responses[scan.responses.length - 1];
-    if (
-      last !== undefined &&
-      (cursor === null || last.step_index > cursor.last_step_index)
-    ) {
-      nextCursor = {
-        last_step_index: last.step_index,
-        last_epoch: last.epoch,
-        last_model: last.model,
-        last_total_tokens: last.total_tokens,
-        last_settings_hash: currentSettingsHash,
-        updated_epoch: nowEpoch,
-      };
-    }
-  }
+  const nextCursor = plan.length > 0 ? plan[plan.length - 1].cursor : null;
 
-  return { evaluations, observations, nextCursor };
+  return { evaluations, observations, plan, nextCursor };
 }

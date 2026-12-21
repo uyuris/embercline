@@ -49,18 +49,34 @@ export async function checkEdgeCircuitBreaker(
   }
 
   if (cache) {
-    const sentinel = await cache.match(new Request(SENTINEL_CACHE_URL));
+    const sentinelRequest = new Request(SENTINEL_CACHE_URL);
+    const sentinel = await cache.match(sentinelRequest);
     if (sentinel) {
-      const payload = (await sentinel.json()) as {
-        tripped_until_ms?: unknown;
-      };
+      let payload: unknown;
+      try {
+        payload = await sentinel.json();
+      } catch {
+        await cache.delete(sentinelRequest);
+        return null;
+      }
       if (
-        typeof payload.tripped_until_ms === "number" &&
-        Number.isFinite(payload.tripped_until_ms) &&
-        payload.tripped_until_ms > nowMs
+        payload === null ||
+        typeof payload !== "object" ||
+        Array.isArray(payload) ||
+        typeof (payload as { tripped_until_ms?: unknown }).tripped_until_ms !==
+          "number" ||
+        !Number.isFinite(
+          (payload as { tripped_until_ms: number }).tripped_until_ms,
+        )
       ) {
-        isolateTrippedUntilMs = payload.tripped_until_ms;
-        return buildCircuitBreakerResponse(payload.tripped_until_ms, nowMs);
+        await cache.delete(sentinelRequest);
+        return null;
+      }
+      const trippedUntilMs = (payload as { tripped_until_ms: number })
+        .tripped_until_ms;
+      if (trippedUntilMs > nowMs) {
+        isolateTrippedUntilMs = trippedUntilMs;
+        return buildCircuitBreakerResponse(trippedUntilMs, nowMs);
       }
     }
   }
