@@ -11,6 +11,7 @@ import path from "node:path";
 
 export const TAIL_READ_BYTES = 256 * 1024;
 export const MAX_GAP_SECONDS = 3600;
+export const MAX_FUTURE_SKEW_SECONDS = 300;
 export const ROUTE_AGY_CLI = "agy-cli";
 
 export const SETTINGS_RELATIVE_PATHS = [
@@ -546,6 +547,11 @@ function hasSettingsChangeBetween(settingsSteps, prevStep, currStep) {
  */
 export function evaluateTranscriptPairs(scan, options) {
   const { cursor, currentSettingsHash, nowEpoch } = options;
+  if (typeof nowEpoch !== "number" || !Number.isInteger(nowEpoch)) {
+    throw new Error(
+      `nowEpoch must be a finite integer Unix epoch in seconds (got ${String(nowEpoch)})`,
+    );
+  }
 
   let prev =
     cursor !== null
@@ -572,6 +578,10 @@ export function evaluateTranscriptPairs(scan, options) {
 
     if (prev === null) {
       reason = "first_turn";
+    } else if (nowEpoch - curr.epoch > MAX_GAP_SECONDS) {
+      reason = "stale_observation";
+    } else if (curr.epoch - nowEpoch > MAX_FUTURE_SKEW_SECONDS) {
+      reason = "future_observation";
     } else if (prev.model !== curr.model) {
       reason = "model_mismatch";
     } else if (

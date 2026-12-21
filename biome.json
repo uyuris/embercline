@@ -10,7 +10,6 @@
       "tsconfig.json",
       "biome.json",
       "vite.config.ts",
-      "vitest.config.ts",
       "wrangler.jsonc"
     ]
   },

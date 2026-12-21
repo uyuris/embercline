@@ -1,8 +1,8 @@
 # Embercline
 
-**Public prompt-cache survival statistics and API for `agy` (Antigravity CLI) — built so you can plug live community-observed survival curves directly into your interactive session workflow, autonomous harnesses, and automation scripts.**
+**Public prompt-cache survival statistics and API for `agy` (Antigravity CLI) — built around a single-round-trip give-and-take client so you can contribute anonymous observations and plug live community-observed survival curves directly into your interactive session workflow, autonomous harnesses, and automation scripts.**
 
-**`agy`（Antigravity CLI）のプロンプトキャッシュ実効寿命を匿名で持ち寄り、手元の対話セッション運用や自律ハーネス・自動化スクリプトのキャッシュ戦略にそのまま取り込むための公開統計基盤・API。**
+**`agy`（Antigravity CLI）のプロンプトキャッシュ実効寿命を匿名で持ち寄り、送信と最新集計の受け取りを 1 往復で完結するギブ・アンド・テイク型の公式クライアントを通じて、手元の対話セッション運用や自律ハーネス・自動化スクリプトのキャッシュ戦略へそのまま取り込むための公開統計基盤・API。**
 
 Live dashboard: [https://embercline.uyuris.dev](https://embercline.uyuris.dev)
 
@@ -23,31 +23,43 @@ Embercline pools minimal anonymous observations from participants into a live 60
 
 Before resuming a heavy conversation with hundreds of thousands of tokens after stepping away, open [https://embercline.uyuris.dev](https://embercline.uyuris.dev) and check your model and region (`APAC`, `NAM`, `EUR`, or `OTHER`). If the hit rate at your elapsed idle time has already dropped, summarize and rotate to a fresh session instead of appending directly and paying a full cache rebuild.
 
-#### 2. Dynamic Control in Autonomous Harnesses & Scripts (`GET /api/v1/weather` / `--read-only`)
+#### 2. Dynamic Control in Autonomous Harnesses & Scripts (Give-and-Take CLI Client)
 
-Query the unauthenticated JSON API (`GET /api/v1/weather`, cached for 20 seconds at the Cloudflare edge; no cross-origin browser CORS headers are added, so fetch it from CLI tools, harnesses, backend servers, or the bundled `node client/embercline-hook.mjs --read-only`) and inspect `series[].buckets[]` (`gap_min_seconds`, `gap_max_seconds`, `hit_rate`, `hits`, `total`, `trend_delta`):
+Invoke the official CLI client (`node ~/.local/share/embercline/embercline-hook.mjs`) from your harness or automation script to get the latest `WeatherSnapshot` JSON (`series[].buckets[]` with `gap_min_seconds`, `gap_max_seconds`, `hit_rate`, `hits`, `total`, `trend_delta`):
 
-- Keep heavy-context jobs moving within elapsed-time buckets where `hit_rate` remains high and `trend_delta` is not falling sharply.
-- Once an idle session has already crossed the survival cliff, stop wasting fixed-interval keepalive pings and branch into a summarize-or-reset path based on your local token cost.
+- **Give-and-take by default**: If unsent anonymous observations exist in your recent `agy` transcripts, the client sends them via `POST /api/v1/observations` (bundling your query parameters on the final request) and prints the server's latest `WeatherSnapshot` in a single round trip. Only when 0 unsent observations exist does it fall back to `GET /api/v1/weather`, emitting the exact same JSON schema.
+- **No double-counting with the interactive `Stop` hook**: Both the default CLI fetch and the background `Stop` hook (`--hook`) share the same per-conversation cursor file and exclusive lock (`~/.local/state/embercline/state.json.lock`).
+- **Adaptive decisions**: Keep heavy-context jobs moving within elapsed-time buckets where `hit_rate` remains high and `trend_delta` is not falling sharply; once an idle session has already crossed the survival cliff, stop wasting fixed-interval keepalive pings and branch into a summarize-or-reset path based on your local token cost.
 
 ---
 
-### Quick Start: Query the API & Join Observation
+### Quick Start: Install, Give-and-Take Fetch & Read-Only Exception
 
-#### Fetch live survival curves (`curl` / `--read-only`)
+Requires Node.js 24+ (zero external npm dependencies).
 
-```sh
-curl -fsSL "https://embercline.uyuris.dev/api/v1/weather?resolution=5&window=60&region=APAC"
-```
-
-Or via the bundled zero-dependency client (Node.js 24+):
+#### 1. One-liner Setup (`install.sh`)
 
 ```sh
-EMBERCLINE_URL="https://embercline.uyuris.dev" \
-  node client/embercline-hook.mjs --read-only --resolution 5 --window 60 --region APAC
+curl -fsSL "https://embercline.uyuris.dev/install.sh" | sh -s -- --url "https://embercline.uyuris.dev"
 ```
 
-Example `GET /api/v1/weather?resolution=5&window=60&region=APAC` response (showing 2 representative buckets from the 12 buckets spanning `0..3600` seconds; every bucket contains all 10 keys):
+From a local checkout (for example, against `pnpm dev:worker` on `http://127.0.0.1:8787`):
+
+```sh
+sh client/install.sh --url "http://127.0.0.1:8787"
+```
+
+`client/install.sh` installs `filter.mjs` and `embercline-hook.mjs` into `~/.local/share/embercline`, writes the normalized endpoint URL to `~/.config/embercline/config.json`, and idempotently merges a `hooks.embercline` (`Stop`) entry (`node "<hookScript>" --hook`) into `~/.gemini/config/hooks.json` without altering existing hooks.
+
+#### 2. Standard Give-and-Take Unified Fetch (Recommended Default)
+
+```sh
+node ~/.local/share/embercline/embercline-hook.mjs --resolution 5 --window 60 --region APAC
+```
+
+This default mode never reads `stdin` (so it never hangs inside non-TTY harness subprocesses). It inspects recent `agy` transcripts (explicit `--transcript <path>`, or files updated within the last 60 minutes under `~/.gemini/antigravity-cli/brain/`), advances the shared cursor under `~/.local/state/embercline/state.json.lock`, sends any unsent valid observations via `POST /api/v1/observations` to receive the latest `WeatherSnapshot` in the same round trip, and falls back to `GET /api/v1/weather` only when there are 0 unsent observations. Because it shares the cursor lock with the `--hook` `Stop` hook, running both never double-counts observations.
+
+Example `WeatherSnapshot` JSON output (`--resolution 5 --window 60 --region APAC`, showing 2 representative buckets from the 12 buckets spanning `0..3600` seconds; every bucket contains all 10 keys):
 
 ```json
 {
@@ -102,26 +114,27 @@ Example `GET /api/v1/weather?resolution=5&window=60&region=APAC` response (showi
 }
 ```
 
-#### Contribute anonymous observations (one-liner `Stop` hook)
+#### 3. Exception Path: Read-Only Fetch Without Telemetry (`--read-only` / `curl`) & Local `--dry-run`
 
-Requires Node.js 24+ (zero external npm dependencies):
+Read-only access is intentionally kept open as an explicit exception for environments without `agy` logs or users who prefer not to send telemetry, so no one is forced to send dummy observations that would pollute the live statistics.
+
+Fetch via `--read-only` (touches neither transcripts nor `state.json`; prints the exact same `WeatherSnapshot` JSON):
 
 ```sh
-curl -fsSL "https://embercline.uyuris.dev/install.sh" | sh -s -- --url "https://embercline.uyuris.dev"
+EMBERCLINE_URL="https://embercline.uyuris.dev" \
+  node ~/.local/share/embercline/embercline-hook.mjs --read-only --resolution 5 --window 60 --region APAC
 ```
 
-From a local checkout (for example, against `pnpm dev:worker` on `http://127.0.0.1:8787`):
+Or query `GET /api/v1/weather` directly with `curl` (Cloudflare edge cache TTL 20 seconds; no cross-origin browser CORS headers are added):
 
 ```sh
-sh client/install.sh --url "http://127.0.0.1:8787"
+curl -fsSL "https://embercline.uyuris.dev/api/v1/weather?resolution=5&window=60&region=APAC"
 ```
 
-`client/install.sh` installs `filter.mjs` and `embercline-hook.mjs` into `~/.local/share/embercline`, writes the normalized endpoint URL to `~/.config/embercline/config.json`, and idempotently merges a `hooks.embercline` (`Stop`) entry into `~/.gemini/config/hooks.json` without altering existing hooks.
-
-#### Inspect locally without sending (`--dry-run`)
+Inspect local pair extraction and exclusion reasons (including 60-minute staleness filtering) without modifying `state.json` or sending:
 
 ```sh
-node client/embercline-hook.mjs --dry-run /path/to/transcript.jsonl
+node ~/.local/share/embercline/embercline-hook.mjs --dry-run /path/to/transcript.jsonl
 ```
 
 ---
@@ -130,11 +143,11 @@ node client/embercline-hook.mjs --dry-run /path/to/transcript.jsonl
 
 Both the lightweight client (`client/`) and the Cloudflare Workers + SQLite Durable Object server (`src/`, `web/`) are open-sourced under the MIT License so every byte sent and stored can be audited end to end:
 
-- **Non-blocking & zero dependencies**: The `Stop` hook spawns a detached child process and immediately prints `{}` and exits `0`, so `agy` is never blocked. It uses only Node.js 24+ built-ins and reads at most the trailing 256 KiB of `transcript.jsonl` in constant size.
+- **Non-blocking & zero dependencies**: The `Stop` hook (`--hook`) spawns a detached `--send` child process and immediately prints `{}` and exits `0`, so `agy` is never blocked. The client uses only Node.js 24+ built-ins and reads at most the trailing 256 KiB of `transcript.jsonl` in constant size.
 - **Strict 5-field anonymous payload**: `POST /api/v1/observations` accepts only `{ model, route, gap_seconds, cache_hit, read_ratio_band }` inside `observation`. Any unknown extra key, unsupported model, or field mismatch is rejected with HTTP `400`. Prompt text, file paths, conversation UUIDs, user identifiers, and local config hashes are never transmitted.
 - **No IP storage & 60-minute ring buffer**: The server maps Cloudflare's coarse continent code to 4 regions (`APAC`, `NAM`, `EUR`, `OTHER`) without reading or storing IP addresses. No external persistent database (D1 / R2) is used; a single SQLite-backed Durable Object (`EmberclineWeatherDO`) holds a fixed 60-slot ring buffer (`minuteEpoch % 60`, checkpointed at most once per minute) where observations older than 60 minutes are excluded from reads and overwritten.
-- **Automatic exclusion of self-inflicted misses & majority-read hit definition**:
-  - `client/filter.mjs` tracks per-conversation UUID cursors and a local SHA-256 hash of 4 settings files (`.gemini/antigravity-cli/settings.json`, `.gemini/config/config.json`, `.gemini/config/hooks.json`, `.gemini/config/mcp_config.json`) in `~/.local/state/embercline/state.json`, automatically excluding: (1) the first turn of a conversation, (2) raw `model` string changes including effort suffixes (such as `gemini-4-neon-medium` vs. `gemini-4-neon-high`), (3) `<USER_SETTINGS_CHANGE>` between turns, (4) total input token (`input_tokens + cache_read_tokens`) decrease or non-positive counts (such as compaction), (5) local 4-file settings hash changes, and (6) elapsed gaps outside `0..3600` seconds or models outside the 4 allowed base models (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen-tiered`, `gemini-helium`).
+- **Automatic exclusion of self-inflicted misses, stale logs & majority-read hit definition**:
+  - `client/filter.mjs` tracks per-conversation UUID cursors and a local SHA-256 hash of 4 settings files (`.gemini/antigravity-cli/settings.json`, `.gemini/config/config.json`, `.gemini/config/hooks.json`, `.gemini/config/mcp_config.json`) in `~/.local/state/embercline/state.json`, automatically excluding: (1) the first turn of a conversation, (2) raw `model` string changes including effort suffixes (such as `gemini-4-neon-medium` vs. `gemini-4-neon-high`), (3) `<USER_SETTINGS_CHANGE>` between turns, (4) total input token (`input_tokens + cache_read_tokens`) decrease or non-positive counts (such as compaction), (5) local 4-file settings hash changes, (6) turns older than 60 minutes (`stale_observation`) or abnormal future timestamps (`future_observation`) so first-time installs never pollute the current slot with old logs, and (7) elapsed gaps outside `0..3600` seconds or models outside the 4 allowed base models (`gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen-tiered`, `gemini-helium`).
   - `cache_hit` is defined as strictly greater than 50% cache read (`2 * cacheReadTokens > totalInputTokens`). Exactly `50%` is classified as a miss (`cache_hit: false`, `read_ratio_band: "25_50"`). On the server, `cache_hit: true` requires `"50_75"` or `"75_100"`, and `cache_hit: false` requires `"0"`, `"1_25"`, or `"25_50"`.
 
 ---
@@ -150,7 +163,7 @@ Both the lightweight client (`client/`) and the Cloudflare Workers + SQLite Dura
 #### Architecture & Self-Hosting
 
 - **Workers Static Assets**: `web/` builds to `dist/client/` (also bundling `install.sh` and `client/{filter.mjs,embercline-hook.mjs}`) and is served with `assets.run_worker_first: ["/api/*"]`, consuming zero Worker invocations for static files.
-- **Single Global Durable Object & Circuit Breaker**: All aggregations route to `WEATHER_DO.idFromName("global")` (`EmberclineWeatherDO`) with an authoritative UTC daily (500,000) and monthly (15,000,000) request circuit breaker. When tripped, the Worker edge layer short-circuits with HTTP `503` using isolate memory and the Cache API without invoking the DO.
+- **Single Global Durable Object & Circuit Breaker**: All aggregations route to `WEATHER_DO.idFromName("global")` (`EmberclineWeatherDO`, delegating pure ring-buffer math to `src/ring-aggregator.ts`) with an authoritative UTC daily (500,000) and monthly (15,000,000) request circuit breaker. When tripped, the Worker edge layer short-circuits with HTTP `503` using isolate memory and the Cache API without invoking the DO.
 - **Environment-free `wrangler.jsonc`**: No Cloudflare Account ID, Zone ID, or custom domain routes are hardcoded in `wrangler.jsonc`; pass account and route settings via Wrangler flags or environment variables when self-hosting.
 
 #### Local Development
@@ -160,6 +173,7 @@ pnpm install
 pnpm lint
 pnpm typecheck
 pnpm build
+pnpm test
 pnpm dev:worker
 ```
 
@@ -182,31 +196,43 @@ Embercline は、参加者が匿名で持ち寄った最小限の観測からモ
 
 席を外したあとに数十万トークンの重い会話を再開する前、公開画面（[https://embercline.uyuris.dev](https://embercline.uyuris.dev)）で自分の地域（`APAC`・`NAM`・`EUR`・`OTHER`）とモデルの生存曲線を確認します。該当する経過時間帯のヒット率がすでに落ちているなら、そのまま追記してキャッシュ再構築コストを被る前に、コンテキストを要約・整理して新規セッションへ切り替える判断に使えます。
 
-#### 2. 自律ハーネス・ランナーからの動的制御（`GET /api/v1/weather` / `--read-only`）
+#### 2. 自律ハーネス・ランナーからの動的制御（ギブ・アンド・テイク一体型クライアント）
 
-認証不要の JSON API（`GET /api/v1/weather`、Cloudflare エッジキャッシュ TTL 20 秒。ブラウザ別オリジン向けの CORS ヘッダは付与しないため、CLI・ハーネス・サーバーや同梱の `node client/embercline-hook.mjs --read-only` から取得します）から `series[].buckets[]`（`gap_min_seconds`・`gap_max_seconds`・`hit_rate`・`hits`・`total`・`trend_delta` 等）を読み取り、手元のコストに応じた分岐を組めます。
+公式クライアント（`node ~/.local/share/embercline/embercline-hook.mjs`）をハーネスや自動化スクリプトから呼び出し、最新の `WeatherSnapshot` JSON（`series[].buckets[]` の `gap_min_seconds`・`gap_max_seconds`・`hit_rate`・`hits`・`total`・`trend_delta` 等）を受け取って制御に組み込めます。
 
-- 重いコンテキストを抱えたジョブは、`hit_rate` が高く急落（負の `trend_delta`）していない時間帯のうちに次ステップを連続実行する。
-- すでに寿命の崖を超えたアイドル状態では、無駄な固定周期 ping を止めて要約や退避経路へ切り替える。
+- **既定がギブ・アンド・テイク 1 往復**: 手元の直近 `agy` ログに未送信の匿名観測があれば `POST /api/v1/observations`（最終 1 件に指定クエリを同梱）で送信と最新 `WeatherSnapshot` 取得を 1 往復で完結させます。未送信観測が 0 件のときだけ `GET /api/v1/weather` へフォールバックし、常にまったく同一の JSON スキーマを標準出力へ返します。
+- **`Stop` フックとの二重送信ゼロ**: 対話セッション向けの自動送信フック（`--hook`）と同一の会話別カーソルファイルおよび排他ロック（`~/.local/state/embercline/state.json.lock`）を共有するため、併用しても同じ観測が二重計上されません。
+- **手元のコストに応じた分岐**: 重いコンテキストを抱えたジョブは `hit_rate` が高く急落（負の `trend_delta`）していない時間帯のうちに次ステップを連続実行し、すでに寿命の崖を超えたアイドル状態では無駄な固定周期 ping を止めて要約や退避経路へ切り替えます。
 
 ---
 
-### クイックスタート：API 取得とワンライナー観測参加
+### クイックスタート：導入・標準のギブ・アンド・テイク取得・送信オフ例外導線
 
-#### 生存曲線を今すぐ取得する（`curl` / `--read-only`）
+Node.js 24+ のみで動作します（外部 npm 依存ゼロ）。
 
-```sh
-curl -fsSL "https://embercline.uyuris.dev/api/v1/weather?resolution=5&window=60&region=APAC"
-```
-
-同梱のゼロ依存クライアント（Node.js 24+）からも取得できます。
+#### 1. ワンライナー導入（`install.sh`）
 
 ```sh
-EMBERCLINE_URL="https://embercline.uyuris.dev" \
-  node client/embercline-hook.mjs --read-only --resolution 5 --window 60 --region APAC
+curl -fsSL "https://embercline.uyuris.dev/install.sh" | sh -s -- --url "https://embercline.uyuris.dev"
 ```
 
-`GET /api/v1/weather?resolution=5&window=60&region=APAC` の返却 JSON 例（`0..3600` 秒をカバーする全 12 バケットのうち代表的な 2 件を抜粋。各バケットは同一の 10 キーを持ちます）：
+ローカルリポジトリから導入する場合（例：`pnpm dev:worker` の `http://127.0.0.1:8787` 向け）：
+
+```sh
+sh client/install.sh --url "http://127.0.0.1:8787"
+```
+
+`client/install.sh` は `filter.mjs` と `embercline-hook.mjs` を `~/.local/share/embercline` へ配置し、正規化した接続先 URL を `~/.config/embercline/config.json` に保存したうえで、既存フックを壊さず `~/.gemini/config/hooks.json` へ `hooks.embercline`（`Stop`、`node "<hookScript>" --hook`）を冪等に登録します。
+
+#### 2. 標準のギブ・アンド・テイク一体取得（推奨の入口）
+
+```sh
+node ~/.local/share/embercline/embercline-hook.mjs --resolution 5 --window 60 --region APAC
+```
+
+この標準モードは標準入力を一切読まないため、非 TTY のハーネス子プロセスから呼んでも待機で止まりません。手元の `agy` トランスクリプト（明示 `--transcript <path>` 指定、または `~/.gemini/antigravity-cli/brain/` 配下で直近 60 分以内に更新された会話ログ）から未送信の匿名観測を抽出し、`~/.local/state/embercline/state.json.lock` 下でカーソルを更新して、未送信があれば `POST /api/v1/observations` の 1 往復で最新 `WeatherSnapshot` を受け取り、0 件のときだけ `GET /api/v1/weather` へフォールバックします。`--hook` フックと排他カーソルを共有しているため二重送信は起きません。
+
+`WeatherSnapshot` の返却 JSON 例（`--resolution 5 --window 60 --region APAC`、`0..3600` 秒をカバーする全 12 バケットのうち代表的な 2 件を抜粋。各バケットは同一の 10 キーを持ちます）：
 
 ```json
 {
@@ -261,26 +287,27 @@ EMBERCLINE_URL="https://embercline.uyuris.dev" \
 }
 ```
 
-#### 匿名観測へ参加する（`Stop` フック導入ワンライナー）
+#### 3. 例外導線：テレメトリ送信オフでの取得専用（`--read-only` / `curl`）とローカル確認（`--dry-run`）
 
-Node.js 24+ のみで動作します（外部 npm 依存ゼロ）。
+手元に `agy` ログを持たない集計参照環境や、テレメトリ送信をオフにしたい利用者がダミー値を送って統計を汚染しないよう、送信オフの取得専用導線を明示的な例外として開放しています。
+
+`--read-only` で取得する（トランスクリプトにも `state.json` にも一切触れず、同一スキーマの `WeatherSnapshot` JSON を返します）：
 
 ```sh
-curl -fsSL "https://embercline.uyuris.dev/install.sh" | sh -s -- --url "https://embercline.uyuris.dev"
+EMBERCLINE_URL="https://embercline.uyuris.dev" \
+  node ~/.local/share/embercline/embercline-hook.mjs --read-only --resolution 5 --window 60 --region APAC
 ```
 
-ローカルリポジトリから導入する場合（例：`pnpm dev:worker` の `http://127.0.0.1:8787` 向け）：
+または `curl` で `GET /api/v1/weather` を直接取得します（Cloudflare エッジキャッシュ TTL 20 秒、ブラウザ別オリジン向け CORS ヘッダ非付与）：
 
 ```sh
-sh client/install.sh --url "http://127.0.0.1:8787"
+curl -fsSL "https://embercline.uyuris.dev/api/v1/weather?resolution=5&window=60&region=APAC"
 ```
 
-`client/install.sh` は `filter.mjs` と `embercline-hook.mjs` を `~/.local/share/embercline` へ配置し、正規化した接続先 URL を `~/.config/embercline/config.json` に保存したうえで、既存フックを壊さず `~/.gemini/config/hooks.json` へ `hooks.embercline`（`Stop`）を冪等に登録します。
-
-#### 送信せずにローカルで判定結果を確認する（`--dry-run`）
+`state.json` を更新せず、送信もせずにローカルでペア抽出と除外理由（60 分鮮度除外を含む）を確認する：
 
 ```sh
-node client/embercline-hook.mjs --dry-run /path/to/transcript.jsonl
+node ~/.local/share/embercline/embercline-hook.mjs --dry-run /path/to/transcript.jsonl
 ```
 
 ---
@@ -289,11 +316,11 @@ node client/embercline-hook.mjs --dry-run /path/to/transcript.jsonl
 
 軽量クライアント（`client/`）と Cloudflare Workers ＋ SQLite Durable Object サーバー（`src/`, `web/`）のすべてを MIT License で公開しており、送信内容から集計・消去までコード全体を確認できます。
 
-- **応答を止めない軽量設計**: `Stop` フックはデタッチ子プロセスを起動して即座に `{}` を返して終了するため、`agy` の応答を一切待たせません。Node.js 24+ 標準機能のみで動作し、`transcript.jsonl` の末尾最大 256 KiB のみを定数サイズで読み取ります。
+- **応答を止めない軽量設計**: `Stop` フック（`--hook`）はデタッチ子プロセス（`--send`）を起動して即座に `{}` を返して終了するため、`agy` の応答を一切待たせません。Node.js 24+ 標準機能のみで動作し、`transcript.jsonl` の末尾最大 256 KiB のみを定数サイズで読み取ります。
 - **厳密 5 項目の匿名送信**: `POST /api/v1/observations` の `observation` は `{ model, route, gap_seconds, cache_hit, read_ratio_band }` の 5 キーのみを受理します。未知の余分なキー・対象 4 ベースモデル外・項目間の整合違反は HTTP `400` で拒否され、プロンプト本文・ファイルパス・会話 UUID・利用者識別子・ローカル設定ハッシュは一切送信しません。
 - **IP 非保存と 60 分固定スロット揮発**: サーバーは Cloudflare の大陸コードから 4 地域（`APAC` / `NAM` / `EUR` / `OTHER`）へ丸めるのみで、IP アドレスを参照・保存しません。永続外部 DB（D1 / R2）は使わず、単一 Durable Object（`EmberclineWeatherDO`）内の SQLite 固定 60 スロット（`minuteEpoch % 60`、チェックポイントは最大 1 分 1 回以下）で管理し、60 分を超えた観測は読み出し対象外かつ巡回上書きで揮発します。
-- **自己起因ミスの自動除外と過半キャッシュ読取の定義**:
-  - `client/filter.mjs` は会話 UUID ごとのカーソルと 4 設定ファイル（`.gemini/antigravity-cli/settings.json`・`.gemini/config/config.json`・`.gemini/config/hooks.json`・`.gemini/config/mcp_config.json`）のローカル SHA-256 ハッシュを `~/.local/state/embercline/state.json` に保持し、次の条件を自動で除外します：（1）初回ターン、（2）effort サフィックスを含む生モデル文字列の不一致（例：`gemini-4-neon-medium` と `gemini-4-neon-high`）、（3）ターン間の `<USER_SETTINGS_CHANGE>`、（4）総入力トークン（`input_tokens + cache_read_tokens`）の減少または 0 以下（圧縮等）、（5）4 設定ファイルハッシュの変化、（6）経過時間 `0..3600` 秒外または対象 4 ベースモデル（`gemini-4-neon`・`gemini-4-carbon`・`gemini-4-hydrogen-tiered`・`gemini-helium`）外。
+- **自己起因ミス・過去ログの自動除外と過半キャッシュ読取の定義**:
+  - `client/filter.mjs` は会話 UUID ごとのカーソルと 4 設定ファイル（`.gemini/antigravity-cli/settings.json`・`.gemini/config/config.json`・`.gemini/config/hooks.json`・`.gemini/config/mcp_config.json`）のローカル SHA-256 ハッシュを `~/.local/state/embercline/state.json` に保持し、次の条件を自動で除外します：（1）初回ターン、（2）effort サフィックスを含む生モデル文字列の不一致（例：`gemini-4-neon-medium` と `gemini-4-neon-high`）、（3）ターン間の `<USER_SETTINGS_CHANGE>`、（4）総入力トークン（`input_tokens + cache_read_tokens`）の減少または 0 以下（圧縮等）、（5）4 設定ファイルハッシュの変化、（6）現在時刻から 60 分超の古いターン（`stale_observation`）や異常未来時刻（`future_observation`）— 初回導入時に過去ログが現在スロットへ混入するのを防ぎます、（7）経過時間 `0..3600` 秒外または対象 4 ベースモデル（`gemini-4-neon`・`gemini-4-carbon`・`gemini-4-hydrogen-tiered`・`gemini-helium`）外。
   - `cache_hit` は過半キャッシュ読取（`2 * cacheReadTokens > totalInputTokens`）で判定し、`50%` ちょうどはミス側（`cache_hit: false`, `read_ratio_band: "25_50"`）に分類します。サーバー側でも `cache_hit: true` は `"50_75"` / `"75_100"`、`cache_hit: false` は `"0"` / `"1_25"` / `"25_50"` との整合を検証します。
 
 ---
@@ -309,7 +336,7 @@ node client/embercline-hook.mjs --dry-run /path/to/transcript.jsonl
 #### アーキテクチャとセルフホスト
 
 - **Workers Static Assets**: `web/` のビルド出力 `dist/client/`（`install.sh` と `client/{filter.mjs,embercline-hook.mjs}` を同梱）を `assets.run_worker_first: ["/api/*"]` で直配信し、静的アセット配信時の Worker 実行消費を 0 に抑えます。
-- **単一グローバル Durable Object と二段サーキットブレーカー**: 全集計は単一インスタンス `WEATHER_DO.idFromName("global")`（`EmberclineWeatherDO`）へ集約し、UTC 日次（500,000 件）・月次（15,000,000 件）の上限を管理します。上限到達時は Worker エッジ側が isolate メモリと Cache API で DO 非呼出のまま HTTP `503` を短絡返却します。
+- **単一グローバル Durable Object と二段サーキットブレーカー**: 全集計は単一インスタンス `WEATHER_DO.idFromName("global")`（`EmberclineWeatherDO`、純粋リング集計は `src/ring-aggregator.ts` に分離）へ集約し、UTC 日次（500,000 件）・月次（15,000,000 件）の上限を管理します。上限到達時は Worker エッジ側が isolate メモリと Cache API で DO 非呼出のまま HTTP `503` を短絡返却します。
 - **環境固有 ID を含まない `wrangler.jsonc`**: Cloudflare Account ID・Zone ID・独自ドメインのルート設定は `wrangler.jsonc` に埋め込んでいません。セルフホスト時は Wrangler のフラグまたは環境変数で渡してください。
 
 #### ローカル開発
@@ -319,6 +346,7 @@ pnpm install
 pnpm lint
 pnpm typecheck
 pnpm build
+pnpm test
 pnpm dev:worker
 ```
 

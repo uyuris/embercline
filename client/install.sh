@@ -185,7 +185,7 @@ hooks.embercline = {
   Stop: [
     {
       type: "command",
-      command: `node "${hookScript}"`,
+      command: `node "${hookScript}" --hook`,
       timeout: 5,
     },
   ],

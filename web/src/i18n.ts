@@ -26,9 +26,9 @@ export interface Messages {
 }
 
 const EN_MESSAGES: Messages = {
-  // ui-prose-exception: 1797822091616-68fd7c3d
+  // ui-prose-exception: 1797828270619-17e05cba
   premiseText:
-    "Anonymous 60-minute prompt-cache hit rates by model, plotted by elapsed time since the previous request (horizontal) and region (vertical). Effective lifetime can drop from 40+ minutes to under 20 under load: check before appending to an idle heavy session to decide whether to summarize and start fresh, or read GET /api/v1/weather from your harness or scripts to adjust wait limits and fallback strategies.",
+    "Anonymous 60-minute prompt-cache hit rates by model, plotted by elapsed time since the previous request (horizontal) and region (vertical). Effective lifetime can drop from 40+ minutes to under 20 under load: check before appending to an idle heavy session to decide whether to summarize and start fresh, or use the CLI client and API (contributing unsent observations in one round trip, with read-only fetch also available) to adapt harness wait limits and fallback strategies.",
   axisLabel: "Elapsed time since previous request (0m → 60m)",
   axisTicks: ["0m", "15m", "30m", "45m", "60m"],
   legendNoData: "No data",
@@ -59,9 +59,9 @@ const EN_MESSAGES: Messages = {
 };
 
 const JA_MESSAGES: Messages = {
-  // ui-prose-exception: 1797822091616-68fd7c3d
+  // ui-prose-exception: 1797828270619-17e05cba
   premiseText:
-    "直近60分の匿名実測によるモデル別のプロンプトキャッシュ生存率・ヒット率（横軸＝前回リクエストからの経過時間、縦軸＝観測地域）です。実効寿命は混雑度で40分台から20分以下へ急に縮むため、放置した重い対話へ追記する前に要約や新規セッションへの切り替えを判断できます。公開 API（GET /api/v1/weather）から生存曲線を取得し、自前のハーネスや自動化スクリプトの待機上限・退避戦略の調整にも組み込めます。",
+    "直近60分の匿名実測によるモデル別のプロンプトキャッシュ生存率・ヒット率（横軸＝前回リクエストからの経過時間、縦軸＝観測地域）です。実効寿命は混雑度で40分台から20分以下へ急に縮むため、放置した重い対話へ追記する前に要約や新規セッションへの切り替えを判断できます。公式クライアントや公開 API（未送信の匿名観測があれば送信と同時に最新曲線を受け取り、送信オフ取得にも対応）を自前のハーネスや自動化スクリプトへ組み込み、待機上限や退避戦略の調整にも使えます。",
   axisLabel: "経過時間（0分＝直後 → 60分）",
   axisTicks: ["0分", "15分", "30分", "45分", "60分"],
   legendNoData: "未観測",

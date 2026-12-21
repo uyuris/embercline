@@ -7,9 +7,11 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -19,18 +21,21 @@ import {
   computeLocalSettingsHash,
   evaluateTranscriptPairs,
   isLowercaseUuid,
+  MAX_FUTURE_SKEW_SECONDS,
+  MAX_GAP_SECONDS,
   normalizeEndpointUrl,
   resolveConversationId,
   scanTranscriptTail,
 } from "./filter.mjs";
 
-const OBSERVATION_HTTP_TIMEOUT_MS = 3000;
-const READ_ONLY_HTTP_TIMEOUT_MS = 5000;
+const SEND_HTTP_TIMEOUT_MS = 3000;
+const WEATHER_HTTP_TIMEOUT_MS = 5000;
 const MAX_CONVERSATIONS_TRACKED = 64;
 const LOCK_ACQUIRE_DEADLINE_MS = 10000;
 const LOCK_BACKOFF_INITIAL_MS = 50;
 const LOCK_BACKOFF_MAX_MS = 400;
 const WEATHER_QUERY_KEYS = ["resolution", "window", "model", "region", "route"];
+const UNSIGNED_INT_RE = /^\d+$/;
 const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 
 /**
@@ -476,17 +481,192 @@ function extractStopHookInput(stdinText) {
 }
 
 /**
- * Parses CLI arguments strictly (fail-fast on unknown flags or missing values).
+ * Resolves the agy home directory (AGY_HOME_DIR env override or os.homedir()).
+ * @returns {string}
+ */
+function getAgyHomeDir() {
+  const fromEnv = process.env.AGY_HOME_DIR;
+  if (fromEnv && fromEnv.length > 0) {
+    return fromEnv;
+  }
+  return os.homedir();
+}
+
+/**
+ * Parses a strict non-negative integer CLI value within optional bounds.
+ * @param {string} raw
+ * @param {string} flag
+ * @param {number} [min]
+ * @param {number} [max]
+ * @returns {number}
+ */
+function parseStrictIntArg(raw, flag, min, max) {
+  if (!UNSIGNED_INT_RE.test(raw)) {
+    throw new Error(`Invalid integer for ${flag}: ${raw}`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value)) {
+    throw new Error(`Out-of-range integer for ${flag}: ${raw}`);
+  }
+  if (min !== undefined && value < min) {
+    throw new Error(`${flag} must be >= ${min} (got ${value})`);
+  }
+  if (max !== undefined && value > max) {
+    throw new Error(`${flag} must be <= ${max} (got ${value})`);
+  }
+  return value;
+}
+
+/**
+ * Builds the `query` object for POST /api/v1/observations from CLI weather parameters.
+ * Omitted parameters are not included.
+ * @param {Record<string, string>} weatherParams
+ * @returns {Record<string, string | number>}
+ */
+function buildPostWeatherQuery(weatherParams) {
+  /** @type {Record<string, string | number>} */
+  const query = {};
+  if (weatherParams.resolution !== undefined) {
+    query.resolution_minutes = parseStrictIntArg(
+      weatherParams.resolution,
+      "--resolution",
+      1,
+      10,
+    );
+  }
+  if (weatherParams.window !== undefined) {
+    query.window_minutes = parseStrictIntArg(
+      weatherParams.window,
+      "--window",
+      5,
+      60,
+    );
+  }
+  if (weatherParams.model !== undefined) {
+    query.model = weatherParams.model;
+  }
+  if (weatherParams.region !== undefined) {
+    query.region = weatherParams.region;
+  }
+  if (weatherParams.route !== undefined) {
+    query.route = weatherParams.route;
+  }
+  return query;
+}
+
+/**
+ * Discovers fresh agy transcripts under `<home>/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl`.
+ * Returns at most MAX_CONVERSATIONS_TRACKED (64) latest conversations ordered by mtimeMs ascending.
+ * @param {number} nowMs
+ * @returns {Array<{ conversationId: string, transcriptPath: string, mtimeMs: number }>}
+ */
+function discoverFreshTranscripts(nowMs) {
+  const brainDir = path.join(
+    getAgyHomeDir(),
+    ".gemini",
+    "antigravity-cli",
+    "brain",
+  );
+  let entries;
+  try {
+    entries = readdirSync(brainDir, { withFileTypes: true });
+  } catch (err) {
+    if (
+      err &&
+      typeof err === "object" &&
+      "code" in err &&
+      err.code === "ENOENT"
+    ) {
+      return [];
+    }
+    throw err;
+  }
+
+  const minMtimeMs = nowMs - MAX_GAP_SECONDS * 1000;
+  const maxMtimeMs = nowMs + MAX_FUTURE_SKEW_SECONDS * 1000;
+  /** @type {Array<{ conversationId: string, transcriptPath: string, mtimeMs: number }>} */
+  const candidates = [];
+
+  for (const entry of entries) {
+    if (!isLowercaseUuid(entry.name)) {
+      continue;
+    }
+    if (!entry.isDirectory() && !entry.isSymbolicLink()) {
+      continue;
+    }
+    const transcriptPath = path.join(
+      brainDir,
+      entry.name,
+      ".system_generated",
+      "logs",
+      "transcript.jsonl",
+    );
+    let st;
+    try {
+      st = statSync(transcriptPath);
+    } catch (err) {
+      if (
+        err &&
+        typeof err === "object" &&
+        "code" in err &&
+        (err.code === "ENOENT" || err.code === "ENOTDIR")
+      ) {
+        continue;
+      }
+      throw err;
+    }
+    if (!st.isFile()) {
+      continue;
+    }
+    if (st.mtimeMs < minMtimeMs || st.mtimeMs > maxMtimeMs) {
+      continue;
+    }
+    candidates.push({
+      conversationId: entry.name,
+      transcriptPath,
+      mtimeMs: st.mtimeMs,
+    });
+  }
+
+  candidates.sort((a, b) =>
+    a.mtimeMs !== b.mtimeMs
+      ? a.mtimeMs - b.mtimeMs
+      : a.conversationId.localeCompare(b.conversationId),
+  );
+  if (candidates.length > MAX_CONVERSATIONS_TRACKED) {
+    return candidates.slice(-MAX_CONVERSATIONS_TRACKED);
+  }
+  return candidates;
+}
+
+/**
+ * Parses CLI arguments strictly (fail-fast on unknown flags, mode conflicts, or missing values).
  * @param {string[]} argv
  */
 function parseArgs(argv) {
-  let mode = "detach";
+  /** @type {"default" | "hook" | "send" | "dry-run" | "read-only"} */
+  let mode = "default";
+  let modeExplicit = false;
   let transcriptPath = null;
   let conversationId = null;
   let url = null;
   let settingsHash = null;
+  /** @type {number | null} */
+  let nowEpoch = null;
   /** @type {Record<string, string>} */
   const weatherParams = {};
+
+  /**
+   * @param {"hook" | "send" | "dry-run" | "read-only"} nextMode
+   * @param {string} flag
+   */
+  function setMode(nextMode, flag) {
+    if (modeExplicit) {
+      throw new Error(`Conflicting mode flag: ${flag}`);
+    }
+    mode = nextMode;
+    modeExplicit = true;
+  }
 
   function requireValue(flag, idx) {
     const val = argv[idx + 1];
@@ -498,26 +678,22 @@ function parseArgs(argv) {
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--send") {
-      if (mode !== "detach") {
-        throw new Error(`Conflicting mode flag: ${arg}`);
-      }
-      mode = "send";
+    if (arg === "--hook") {
+      setMode("hook", arg);
+    } else if (arg === "--send") {
+      setMode("send", arg);
     } else if (arg === "--dry-run") {
-      if (mode !== "detach") {
-        throw new Error(`Conflicting mode flag: ${arg}`);
-      }
-      mode = "dry-run";
+      setMode("dry-run", arg);
       const next = argv[i + 1];
       if (next !== undefined && !next.startsWith("--")) {
+        if (transcriptPath !== null) {
+          throw new Error(`Unexpected positional argument: ${next}`);
+        }
         transcriptPath = next;
         i += 1;
       }
     } else if (arg === "--read-only") {
-      if (mode !== "detach") {
-        throw new Error(`Conflicting mode flag: ${arg}`);
-      }
-      mode = "read-only";
+      setMode("read-only", arg);
     } else if (arg === "--transcript") {
       transcriptPath = requireValue(arg, i);
       i += 1;
@@ -529,6 +705,9 @@ function parseArgs(argv) {
       i += 1;
     } else if (arg === "--settings-hash") {
       settingsHash = requireValue(arg, i);
+      i += 1;
+    } else if (arg === "--now-epoch") {
+      nowEpoch = parseStrictIntArg(requireValue(arg, i), arg, 0);
       i += 1;
     } else if (arg.startsWith("--")) {
       const key = arg.slice(2);
@@ -551,16 +730,17 @@ function parseArgs(argv) {
     conversationId,
     url,
     settingsHash,
+    nowEpoch,
     weatherParams,
   };
 }
 
 /**
- * Fetches GET <endpoint>/api/v1/weather and writes JSON to stdout without sending any observation.
+ * Fetches GET <endpoint>/api/v1/weather and writes WeatherSnapshot JSON to stdout.
  * @param {string} endpointUrl
  * @param {Record<string, string>} weatherParams
  */
-async function runReadOnly(endpointUrl, weatherParams) {
+async function fetchWeatherSnapshot(endpointUrl, weatherParams) {
   const weatherUrl = new URL(`${endpointUrl}/api/v1/weather`);
   for (const key of WEATHER_QUERY_KEYS) {
     const val = weatherParams[key];
@@ -571,12 +751,15 @@ async function runReadOnly(endpointUrl, weatherParams) {
   const response = await fetch(weatherUrl, {
     method: "GET",
     headers: { accept: "application/json" },
-    signal: AbortSignal.timeout(READ_ONLY_HTTP_TIMEOUT_MS),
+    signal: AbortSignal.timeout(WEATHER_HTTP_TIMEOUT_MS),
   });
   if (!response.ok) {
     throw new Error(`GET ${weatherUrl} failed with HTTP ${response.status}`);
   }
   const data = await response.json();
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Error(`GET ${weatherUrl} returned invalid JSON snapshot`);
+  }
   process.stdout.write(`${JSON.stringify(data, null, 2)}\n`);
 }
 
@@ -585,8 +768,14 @@ async function runReadOnly(endpointUrl, weatherParams) {
  * @param {string} transcriptPath
  * @param {string | null} cliConversationId
  * @param {string | null} cliSettingsHash
+ * @param {number | null} cliNowEpoch
  */
-function runDryRun(transcriptPath, cliConversationId, cliSettingsHash) {
+function runDryRun(
+  transcriptPath,
+  cliConversationId,
+  cliSettingsHash,
+  cliNowEpoch,
+) {
   const conversationId = resolveConversationId({
     transcriptPath,
     explicitId: cliConversationId,
@@ -601,7 +790,7 @@ function runDryRun(transcriptPath, cliConversationId, cliSettingsHash) {
     override: cliSettingsHash,
   });
   const scan = scanTranscriptTail(transcriptPath);
-  const nowEpoch = Math.floor(Date.now() / 1000);
+  const nowEpoch = cliNowEpoch ?? Math.floor(Date.now() / 1000);
   const { evaluations, observations } = evaluateTranscriptPairs(scan, {
     cursor,
     currentSettingsHash,
@@ -619,23 +808,171 @@ function runDryRun(transcriptPath, cliConversationId, cliSettingsHash) {
 }
 
 /**
- * Sends a single observation payload with 3s timeout, fail-open on network/HTTP errors.
+ * Sends a single observation payload fail-open on network/HTTP errors.
  * @param {string} endpointUrl
  * @param {unknown} observation
+ * @param {number} timeoutMs
  * @returns {Promise<boolean>}
  */
-async function postObservationFailOpen(endpointUrl, observation) {
+async function postObservationFailOpen(endpointUrl, observation, timeoutMs) {
   try {
     const response = await fetch(`${endpointUrl}/api/v1/observations`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ observation }),
-      signal: AbortSignal.timeout(OBSERVATION_HTTP_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     return response.ok;
   } catch {
     return false;
   }
+}
+
+/**
+ * Sends the final observation together with weather query in one round-trip
+ * and writes `body.snapshot` (WeatherSnapshot) to stdout. Fails fast on error.
+ * @param {string} endpointUrl
+ * @param {unknown} observation
+ * @param {Record<string, string | number>} query
+ */
+async function postObservationAndPrintSnapshot(
+  endpointUrl,
+  observation,
+  query,
+) {
+  const postUrl = `${endpointUrl}/api/v1/observations`;
+  const response = await fetch(postUrl, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      accept: "application/json",
+    },
+    body: JSON.stringify({ observation, query }),
+    signal: AbortSignal.timeout(WEATHER_HTTP_TIMEOUT_MS),
+  });
+  if (!response.ok) {
+    throw new Error(`POST ${postUrl} failed with HTTP ${response.status}`);
+  }
+  const body = await response.json();
+  if (
+    !body ||
+    typeof body !== "object" ||
+    Array.isArray(body) ||
+    !("snapshot" in body) ||
+    !body.snapshot ||
+    typeof body.snapshot !== "object" ||
+    Array.isArray(body.snapshot)
+  ) {
+    throw new Error(
+      `POST ${postUrl} response did not contain a valid "snapshot" object`,
+    );
+  }
+  process.stdout.write(`${JSON.stringify(body.snapshot, null, 2)}\n`);
+}
+
+/**
+ * Standard give-and-take mode (default when no mode flag is passed):
+ * - Never reads stdin.
+ * - Evaluates explicit transcript or auto-discovered fresh transcripts under state lock.
+ * - If K >= 1 unsent observations exist, sends 1..K-1 fail-open and the K-th with `{ observation, query }`
+ *   to obtain `WeatherSnapshot` in a single round-trip.
+ * - If 0 unsent observations exist, falls back to GET /api/v1/weather with identical JSON output.
+ * @param {{
+ *   endpointUrl: string,
+ *   transcriptPath: string | null,
+ *   conversationId: string | null,
+ *   settingsHash: string | null,
+ *   weatherParams: Record<string, string>,
+ * }} opts
+ */
+async function runGiveAndTake(opts) {
+  const {
+    endpointUrl,
+    transcriptPath,
+    conversationId,
+    settingsHash,
+    weatherParams,
+  } = opts;
+
+  const query = buildPostWeatherQuery(weatherParams);
+  const nowMs = Date.now();
+  const nowEpoch = Math.floor(nowMs / 1000);
+
+  /** @type {Array<{ conversationId: string, transcriptPath: string }>} */
+  let targets;
+  if (transcriptPath !== null) {
+    const resolvedId = resolveConversationId({
+      transcriptPath,
+      explicitId: conversationId,
+      required: true,
+    });
+    if (resolvedId === null) {
+      throw new Error("Failed to resolve conversation UUID");
+    }
+    targets = [{ conversationId: resolvedId, transcriptPath }];
+  } else {
+    targets = discoverFreshTranscripts(nowMs);
+  }
+
+  /** @type {ReturnType<typeof evaluateTranscriptPairs>["observations"]} */
+  const observations = [];
+
+  if (targets.length > 0) {
+    const currentSettingsHash = computeLocalSettingsHash({
+      override: settingsHash,
+    });
+    const scannedTargets = targets.map((target) => ({
+      conversationId: target.conversationId,
+      scan: scanTranscriptTail(target.transcriptPath),
+    }));
+
+    const statePath = getStateFilePath();
+    const lockPath = `${statePath}.lock`;
+    acquireStateLock(lockPath);
+    try {
+      const { state, existed } = readStateFile(statePath);
+      let mutated = !existed;
+
+      for (const item of scannedTargets) {
+        const cursor = state.conversations[item.conversationId] ?? null;
+        const result = evaluateTranscriptPairs(item.scan, {
+          cursor,
+          currentSettingsHash,
+          nowEpoch,
+        });
+        for (const obs of result.observations) {
+          observations.push(obs);
+        }
+        if (result.nextCursor !== null) {
+          state.conversations[item.conversationId] = result.nextCursor;
+          mutated = true;
+        }
+      }
+
+      if (mutated) {
+        pruneConversations(state);
+        writeStateFileAtomic(statePath, state);
+      }
+    } finally {
+      releaseStateLock(lockPath);
+    }
+  }
+
+  if (observations.length === 0) {
+    await fetchWeatherSnapshot(endpointUrl, weatherParams);
+    return;
+  }
+
+  for (let i = 0; i < observations.length - 1; i += 1) {
+    await postObservationFailOpen(
+      endpointUrl,
+      observations[i],
+      WEATHER_HTTP_TIMEOUT_MS,
+    );
+  }
+
+  const lastObservation = observations[observations.length - 1];
+  await postObservationAndPrintSnapshot(endpointUrl, lastObservation, query);
 }
 
 /**
@@ -688,7 +1025,11 @@ async function runSend(
   }
 
   for (const observation of observations) {
-    await postObservationFailOpen(endpointUrl, observation);
+    await postObservationFailOpen(
+      endpointUrl,
+      observation,
+      SEND_HTTP_TIMEOUT_MS,
+    );
   }
 }
 
@@ -731,9 +1072,13 @@ function runDetach(
 async function main() {
   const args = parseArgs(process.argv.slice(2));
 
+  if (args.nowEpoch !== null && args.mode !== "dry-run") {
+    throw new Error("--now-epoch is only supported with --dry-run");
+  }
+
   if (args.mode === "read-only") {
     const endpointUrl = resolveEndpointUrl(args.url);
-    await runReadOnly(endpointUrl, args.weatherParams);
+    await fetchWeatherSnapshot(endpointUrl, args.weatherParams);
     return;
   }
 
@@ -741,11 +1086,50 @@ async function main() {
     if (!args.transcriptPath) {
       throw new Error("--dry-run requires a transcript path");
     }
-    runDryRun(args.transcriptPath, args.conversationId, args.settingsHash);
+    runDryRun(
+      args.transcriptPath,
+      args.conversationId,
+      args.settingsHash,
+      args.nowEpoch,
+    );
     return;
   }
 
   const endpointUrl = resolveEndpointUrl(args.url);
+
+  if (args.mode === "default") {
+    await runGiveAndTake({
+      endpointUrl,
+      transcriptPath: args.transcriptPath,
+      conversationId: args.conversationId,
+      settingsHash: args.settingsHash,
+      weatherParams: args.weatherParams,
+    });
+    return;
+  }
+
+  if (args.mode === "send") {
+    if (!args.transcriptPath) {
+      throw new Error("--send requires --transcript <path>");
+    }
+    const conversationId = resolveConversationId({
+      transcriptPath: args.transcriptPath,
+      explicitId: args.conversationId,
+      required: true,
+    });
+    if (conversationId === null) {
+      throw new Error("Failed to resolve conversation UUID");
+    }
+    await runSend(
+      args.transcriptPath,
+      conversationId,
+      endpointUrl,
+      args.settingsHash,
+    );
+    return;
+  }
+
+  // args.mode === "hook"
   let transcriptPath = args.transcriptPath;
   let hookConversationId = null;
 
@@ -763,16 +1147,6 @@ async function main() {
   });
   if (conversationId === null) {
     throw new Error("Failed to resolve conversation UUID");
-  }
-
-  if (args.mode === "send") {
-    await runSend(
-      transcriptPath,
-      conversationId,
-      endpointUrl,
-      args.settingsHash,
-    );
-    return;
   }
 
   runDetach(transcriptPath, conversationId, endpointUrl, args.settingsHash);

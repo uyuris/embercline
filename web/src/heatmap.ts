@@ -5,7 +5,7 @@ import {
   DEFAULT_RESOLUTION,
   type ResolutionMinutes,
   type WeatherSnapshot,
-} from "./types";
+} from "./types.ts";
 
 export interface HeatmapCell {
   readonly index: number;
