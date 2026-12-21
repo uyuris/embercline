@@ -11,7 +11,7 @@ export const RING_SLOT_COUNT = 60;
 export const MAX_ACTIVE_MODELS = 64;
 export const MAX_ACTIVE_ROUTES = 32;
 export const MAX_KEYS_PER_SLOT = 1024;
-export const MIN_PUBLIC_SERIES_SAMPLES = 3;
+export const MIN_PUBLIC_SERIES_SAMPLES = 1;
 
 export interface RingSlot {
   minuteEpoch: number;
@@ -24,7 +24,6 @@ export interface InternalRingPayload {
 }
 
 export interface RecordRingObservationOptions {
-  minSeriesSamples?: number;
   maxActiveModels?: number;
   maxActiveRoutes?: number;
   maxKeysPerSlot?: number;
@@ -33,16 +32,6 @@ export interface RecordRingObservationOptions {
 
 export interface BuildWeatherSnapshotOptions {
   minSeriesSamples?: number;
-}
-
-export class CardinalityLimitError extends Error {
-  readonly status = 429;
-  readonly code = "cardinality_limit_exceeded";
-
-  constructor(message: string) {
-    super(message);
-    this.name = "CardinalityLimitError";
-  }
 }
 
 interface BucketAccumulator {
@@ -165,24 +154,44 @@ export function makeCounterKey(obs: NormalizedObservation): string {
   return `${obs.model}|${obs.region}|${obs.route}|${obs.gap_minute}`;
 }
 
-function findEvictionVictim(
-  totals: ReadonlyMap<string, number>,
-  minSeriesSamples: number,
-): string | null {
-  let victim: string | null = null;
-  let victimCount = Number.POSITIVE_INFINITY;
-  for (const [name, count] of totals) {
-    if (count >= minSeriesSamples) {
-      continue;
+interface LfuEntry {
+  total: number;
+  lastMinute: number;
+}
+
+function recordLfuStat(
+  map: Map<string, LfuEntry>,
+  name: string,
+  total: number,
+  minuteEpoch: number,
+): void {
+  const prev = map.get(name);
+  if (prev) {
+    prev.total += total;
+    if (minuteEpoch > prev.lastMinute) {
+      prev.lastMinute = minuteEpoch;
     }
+  } else {
+    map.set(name, { total, lastMinute: minuteEpoch });
+  }
+}
+
+function findLfuVictim(stats: ReadonlyMap<string, LfuEntry>): string | null {
+  let victim: string | null = null;
+  let victimStat: LfuEntry | null = null;
+  for (const [name, stat] of stats) {
     if (
-      count < victimCount ||
-      (count === victimCount &&
-        victim !== null &&
+      victim === null ||
+      victimStat === null ||
+      stat.total < victimStat.total ||
+      (stat.total === victimStat.total &&
+        stat.lastMinute < victimStat.lastMinute) ||
+      (stat.total === victimStat.total &&
+        stat.lastMinute === victimStat.lastMinute &&
         name.localeCompare(victim) < 0)
     ) {
       victim = name;
-      victimCount = count;
+      victimStat = stat;
     }
   }
   return victim;
@@ -194,10 +203,6 @@ export function recordRingObservation(
   currentMinute: number,
   options?: RecordRingObservationOptions,
 ): number {
-  const minSeriesSamples = validatePositiveInt(
-    options?.minSeriesSamples ?? MIN_PUBLIC_SERIES_SAMPLES,
-    "minSeriesSamples",
-  );
   const maxActiveModels = validatePositiveInt(
     options?.maxActiveModels ?? MAX_ACTIVE_MODELS,
     "maxActiveModels",
@@ -229,8 +234,9 @@ export function recordRingObservation(
   }
 
   const minRingMinute = currentMinute - (RING_SLOT_COUNT - 1);
-  const activeModels = new Map<string, number>();
-  const activeRoutes = new Map<string, number>();
+  const activeModels = new Map<string, LfuEntry>();
+  const activeRoutes = new Map<string, LfuEntry>();
+  const currentSlotKeyStats = new Map<string, LfuEntry>();
 
   for (const slot of slots) {
     if (
@@ -251,46 +257,64 @@ export function recordRingObservation(
       }
       const model = parts[0] as string;
       const route = parts[2] as string;
-      activeModels.set(model, (activeModels.get(model) ?? 0) + total);
-      activeRoutes.set(route, (activeRoutes.get(route) ?? 0) + total);
+      recordLfuStat(activeModels, model, total, slot.minuteEpoch);
+      recordLfuStat(activeRoutes, route, total, slot.minuteEpoch);
+      if (isCurrentSlotActive && entryKey in currentSlot.counts) {
+        recordLfuStat(currentSlotKeyStats, entryKey, total, slot.minuteEpoch);
+      }
     }
   }
 
   let victimModel: string | null = null;
   if (!activeModels.has(obs.model) && activeModels.size >= maxActiveModels) {
-    victimModel = findEvictionVictim(activeModels, minSeriesSamples);
-    if (victimModel === null) {
-      throw new CardinalityLimitError("Active model cardinality limit reached");
+    victimModel = findLfuVictim(activeModels);
+  }
+
+  if (victimModel !== null) {
+    activeRoutes.clear();
+    for (let i = 0; i < slots.length; i += 1) {
+      const slot = slots[i];
+      if (
+        !slot ||
+        slot.minuteEpoch < minRingMinute ||
+        slot.minuteEpoch > currentMinute
+      ) {
+        continue;
+      }
+      let mutated = false;
+      for (const [entryKey, pair] of Object.entries(slot.counts)) {
+        const parts = entryKey.split("|");
+        if (parts.length !== 4) {
+          continue;
+        }
+        if (parts[0] === victimModel) {
+          delete slot.counts[entryKey];
+          currentSlotKeyStats.delete(entryKey);
+          mutated = true;
+          continue;
+        }
+        const total = pair[1];
+        if (total > 0) {
+          recordLfuStat(
+            activeRoutes,
+            parts[2] as string,
+            total,
+            slot.minuteEpoch,
+          );
+        }
+      }
+      if (mutated) {
+        options?.onSlotMutated?.(i);
+      }
     }
   }
 
   let victimRoute: string | null = null;
   if (!activeRoutes.has(obs.route) && activeRoutes.size >= maxActiveRoutes) {
-    victimRoute = findEvictionVictim(activeRoutes, minSeriesSamples);
-    if (victimRoute === null) {
-      throw new CardinalityLimitError("Active route cardinality limit reached");
-    }
+    victimRoute = findLfuVictim(activeRoutes);
   }
 
-  if (isCurrentSlotActive) {
-    let survivingKeys = 0;
-    for (const entryKey of Object.keys(currentSlot.counts)) {
-      const parts = entryKey.split("|");
-      if (
-        parts.length === 4 &&
-        ((victimModel !== null && parts[0] === victimModel) ||
-          (victimRoute !== null && parts[2] === victimRoute))
-      ) {
-        continue;
-      }
-      survivingKeys += 1;
-    }
-    if (survivingKeys >= maxKeysPerSlot) {
-      throw new CardinalityLimitError("Slot key cardinality limit reached");
-    }
-  }
-
-  if (victimModel !== null || victimRoute !== null) {
+  if (victimRoute !== null) {
     for (let i = 0; i < slots.length; i += 1) {
       const slot = slots[i];
       if (
@@ -303,18 +327,29 @@ export function recordRingObservation(
       let mutated = false;
       for (const entryKey of Object.keys(slot.counts)) {
         const parts = entryKey.split("|");
-        if (
-          parts.length === 4 &&
-          ((victimModel !== null && parts[0] === victimModel) ||
-            (victimRoute !== null && parts[2] === victimRoute))
-        ) {
+        if (parts.length === 4 && parts[2] === victimRoute) {
           delete slot.counts[entryKey];
+          currentSlotKeyStats.delete(entryKey);
           mutated = true;
         }
       }
       if (mutated) {
         options?.onSlotMutated?.(i);
       }
+    }
+  }
+
+  if (isCurrentSlotActive) {
+    let survivingKeys = Object.keys(currentSlot.counts).length;
+    while (survivingKeys >= maxKeysPerSlot) {
+      const victimKey = findLfuVictim(currentSlotKeyStats);
+      if (victimKey === null) {
+        break;
+      }
+      delete currentSlot.counts[victimKey];
+      currentSlotKeyStats.delete(victimKey);
+      survivingKeys -= 1;
+      options?.onSlotMutated?.(slotIndex);
     }
   }
 

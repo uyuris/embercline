@@ -1,7 +1,6 @@
 import { buildCircuitBreakerResponse } from "./circuit-breaker.ts";
 import {
   buildWeatherSnapshot,
-  CardinalityLimitError,
   createEmptyRingSlots,
   type InternalRingPayload,
   isValidSlotCounts,
@@ -21,14 +20,14 @@ import type {
   WeatherSnapshot,
 } from "./types.ts";
 
-export const DAILY_REQUEST_CAP = 500_000;
-export const MONTHLY_REQUEST_CAP = 15_000_000;
+export const DAILY_WRITE_CAP = 450_000;
+export const MONTHLY_WRITE_CAP = 13_500_000;
 export const ALARM_FLUSH_DELAY_MS = 15_000;
 export { RING_SLOT_COUNT };
 
 export interface WeatherDOOptions {
-  dailyRequestCap?: number;
-  monthlyRequestCap?: number;
+  dailyWriteCap?: number;
+  monthlyWriteCap?: number;
   minSeriesSamples?: number;
   maxActiveModels?: number;
   maxActiveRoutes?: number;
@@ -61,8 +60,8 @@ interface CircuitStateRow {
 }
 
 interface ObservePayload {
-  observation: NormalizedObservation;
-  query: WeatherQuery;
+  observations: NormalizedObservation[];
+  query: WeatherQuery | null;
 }
 
 function getUtcDay(nowMs: number): string {
@@ -109,8 +108,8 @@ function internalErrorResponse(): Response {
 
 export class EmberclineWeatherDO {
   private readonly state: DurableObjectState;
-  private readonly dailyRequestCap: number;
-  private readonly monthlyRequestCap: number;
+  private readonly dailyWriteCap: number;
+  private readonly monthlyWriteCap: number;
   private readonly minSeriesSamples: number;
   private readonly maxActiveModels: number;
   private readonly maxActiveRoutes: number;
@@ -130,13 +129,13 @@ export class EmberclineWeatherDO {
     options?: WeatherDOOptions,
   ) {
     this.state = state;
-    this.dailyRequestCap = validatePositiveCap(
-      options?.dailyRequestCap ?? DAILY_REQUEST_CAP,
-      "dailyRequestCap",
+    this.dailyWriteCap = validatePositiveCap(
+      options?.dailyWriteCap ?? DAILY_WRITE_CAP,
+      "dailyWriteCap",
     );
-    this.monthlyRequestCap = validatePositiveCap(
-      options?.monthlyRequestCap ?? MONTHLY_REQUEST_CAP,
-      "monthlyRequestCap",
+    this.monthlyWriteCap = validatePositiveCap(
+      options?.monthlyWriteCap ?? MONTHLY_WRITE_CAP,
+      "monthlyWriteCap",
     );
     this.minSeriesSamples =
       options?.minSeriesSamples !== undefined
@@ -310,7 +309,7 @@ export class EmberclineWeatherDO {
     this.flushDirtyToSqlite(currentMinute);
   }
 
-  private consumeRequestBudget(nowMs: number): Response | null {
+  private consumeWriteBudget(nowMs: number): Response | null {
     if (this.circuitState.trippedUntilMs > nowMs) {
       return buildCircuitBreakerResponse(
         this.circuitState.trippedUntilMs,
@@ -341,9 +340,9 @@ export class EmberclineWeatherDO {
     this.circuitDirty = true;
 
     let trippedUntilMs = 0;
-    if (this.circuitState.monthlyCount > this.monthlyRequestCap) {
+    if (this.circuitState.monthlyCount > this.monthlyWriteCap) {
       trippedUntilMs = nextUtcMonthStartMs(nowMs);
-    } else if (this.circuitState.dailyCount > this.dailyRequestCap) {
+    } else if (this.circuitState.dailyCount > this.dailyWriteCap) {
       trippedUntilMs = nextUtcDayStartMs(nowMs);
     }
 
@@ -361,7 +360,6 @@ export class EmberclineWeatherDO {
     currentMinute: number,
   ): void {
     recordRingObservation(this.slots, obs, currentMinute, {
-      minSeriesSamples: this.minSeriesSamples,
       maxActiveModels: this.maxActiveModels,
       maxActiveRoutes: this.maxActiveRoutes,
       maxKeysPerSlot: this.maxKeysPerSlot,
@@ -410,36 +408,32 @@ export class EmberclineWeatherDO {
       }
 
       if (request.method === "POST" && url.pathname === "/observe") {
-        const blocked = this.consumeRequestBudget(nowMs);
+        const blocked = this.consumeWriteBudget(nowMs);
         if (blocked) {
           return blocked;
         }
 
         const payload = (await request.json()) as ObservePayload;
-        try {
-          this.recordObservation(payload.observation, currentMinute);
-        } catch (err) {
-          if (err instanceof CardinalityLimitError) {
-            await this.maybeFlushCheckpoint(currentMinute, nowMs);
-            return Response.json(
-              { error: err.code, message: err.message },
-              {
-                status: err.status,
-                headers: { "Cache-Control": "no-store" },
-              },
-            );
-          }
-          throw err;
+        const uniqueModels = new Set<string>();
+        for (const obs of payload.observations) {
+          this.recordObservation(obs, currentMinute);
+          uniqueModels.add(obs.model);
         }
         await this.maybeFlushCheckpoint(currentMinute, nowMs);
 
-        const snapshot = this.buildSnapshot(payload.query, nowMs);
+        const lastObs = payload.observations[
+          payload.observations.length - 1
+        ] as NormalizedObservation;
         const responseBody: ObservationResponse = {
           accepted: true,
-          normalized_model: payload.observation.model,
-          region: payload.observation.region,
-          snapshot,
+          accepted_count: payload.observations.length,
+          normalized_model: lastObs.model,
+          normalized_models: Array.from(uniqueModels),
+          region: lastObs.region,
         };
+        if (payload.query !== null) {
+          responseBody.snapshot = this.buildSnapshot(payload.query, nowMs);
+        }
         return Response.json(responseBody, {
           status: 200,
           headers: { "Cache-Control": "no-store" },
@@ -447,11 +441,6 @@ export class EmberclineWeatherDO {
       }
 
       if (request.method === "GET" && url.pathname === "/internal/ring") {
-        const blocked = this.consumeRequestBudget(nowMs);
-        if (blocked) {
-          return blocked;
-        }
-
         await this.maybeFlushCheckpoint(currentMinute, nowMs);
         const ringPayload = this.buildActiveRingPayload(currentMinute, nowMs);
         return Response.json(ringPayload, {

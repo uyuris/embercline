@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   closeSync,
+  constants as fsConstants,
   fstatSync,
   openSync,
   readFileSync,
@@ -67,8 +68,24 @@ export function isReservedExampleHost(hostname) {
 }
 
 /**
+ * Checks whether a hostname is a loopback address (127.0.0.1, localhost, [::1], ::1).
+ * @param {string} hostname
+ * @returns {boolean}
+ */
+export function isLoopbackHost(hostname) {
+  const host = hostname.toLowerCase().replace(/\.+$/, "");
+  return (
+    host === "127.0.0.1" ||
+    host === "localhost" ||
+    host === "[::1]" ||
+    host === "::1"
+  );
+}
+
+/**
  * Validates and normalizes an Embercline endpoint URL.
- * Rejects non-http(s) protocols and RFC 2606 reserved example/invalid hosts.
+ * Requires https:// except for loopback hosts (127.0.0.1, localhost, [::1]),
+ * and rejects RFC 2606 reserved example/invalid hosts.
  * @param {string} rawUrl
  * @returns {string}
  */
@@ -81,7 +98,12 @@ export function normalizeEndpointUrl(rawUrl) {
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new Error(
-      `Embercline URL must use http or https protocol: ${rawUrl}`,
+      `Embercline URL must use https:// (or http:// for loopback): ${rawUrl}`,
+    );
+  }
+  if (parsed.protocol === "http:" && !isLoopbackHost(parsed.hostname)) {
+    throw new Error(
+      `Embercline URL must use https:// for non-loopback hosts (got ${parsed.hostname}): ${rawUrl}`,
     );
   }
   if (isReservedExampleHost(parsed.hostname)) {
@@ -449,12 +471,18 @@ function containsUserSettingsChange(value) {
  * }}
  */
 export function scanTranscriptTail(transcriptPath) {
-  const fd = openSync(transcriptPath, "r");
+  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0);
+  const fd = openSync(transcriptPath, openFlags);
   let buf;
   let readStart = 0;
   let bytesRead = 0;
   try {
     const stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new Error(
+        `Transcript path is not a regular file: ${transcriptPath}`,
+      );
+    }
     const size = stat.size;
     if (size === 0) {
       return { responses: [], settingsChangeSteps: [], bytesRead: 0 };

@@ -22,11 +22,27 @@ import {
 } from "./types";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
-const RAW_GITHUB_REPO_URL: string | undefined = import.meta.env
-  .VITE_GITHUB_REPO_URL;
-const GITHUB_REPO_URL = (
-  RAW_GITHUB_REPO_URL ?? "https://github.com/uyuris/embercline"
-).trim();
+const DEFAULT_GITHUB_REPO_URL = "https://github.com/uyuris/embercline";
+
+function resolveSafeGithubRepoUrl(raw: string | undefined): string | null {
+  const candidate = (raw ?? DEFAULT_GITHUB_REPO_URL).trim();
+  if (candidate === "") {
+    return null;
+  }
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      return parsed.href;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+const GITHUB_REPO_URL = resolveSafeGithubRepoUrl(
+  import.meta.env.VITE_GITHUB_REPO_URL,
+);
 const AUTO_REFRESH_INTERVAL_MS = 60_000;
 const MAX_RETRY_AFTER_INTERVAL_MS = 3_600_000;
 const VISIBILITY_REFRESH_MIN_AGE_MS = 20_000;
@@ -382,7 +398,7 @@ class EmberclineHeatmapApp {
     });
 
     appendNodes(controls, this.langGroupEl, this.refreshBtn);
-    if (GITHUB_REPO_URL !== "") {
+    if (GITHUB_REPO_URL !== null) {
       this.githubLinkEl = document.createElement("a");
       this.githubLinkEl.className = "icon-btn";
       this.githubLinkEl.href = GITHUB_REPO_URL;

@@ -96,6 +96,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
       exit 1
     fi
     EMBERCLINE_HOOKS_FILE="$HOOKS_FILE" node -e '
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const hooksFile = process.env.EMBERCLINE_HOOKS_FILE;
 const raw = fs.readFileSync(hooksFile, "utf8");
@@ -110,8 +111,11 @@ if (!Object.prototype.hasOwnProperty.call(parsed, "embercline")) {
   process.exit(0);
 }
 delete parsed.embercline;
-const tmpPath = `${hooksFile}.${process.pid}.tmp`;
-fs.writeFileSync(tmpPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
+const tmpPath = `${hooksFile}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`;
+fs.writeFileSync(tmpPath, `${JSON.stringify(parsed, null, 2)}\n`, {
+  encoding: "utf8",
+  mode: 0o600,
+});
 fs.renameSync(tmpPath, hooksFile);
 '
   fi
@@ -129,56 +133,37 @@ if [ -z "$URL" ]; then
 fi
 
 case "$URL" in
-  http://*|https://*)
+  https://*|http://127.0.0.1|http://127.0.0.1[:/]*|http://localhost|http://localhost[:/]*|http://\[::1\]|http://\[::1\][:/]*)
+    ;;
+  http://*)
+    echo "embercline-install: URL must use https:// for non-loopback host: $URL" >&2
+    exit 1
     ;;
   *)
-    echo "embercline-install: URL must start with http:// or https://: $URL" >&2
+    echo "embercline-install: URL must use https:// (or http:// for loopback): $URL" >&2
     exit 1
     ;;
 esac
+
+if [ -n "${EMBERCLINE_RAW_BASE:-}" ]; then
+  case "$EMBERCLINE_RAW_BASE" in
+    https://*|http://127.0.0.1|http://127.0.0.1[:/]*|http://localhost|http://localhost[:/]*|http://\[::1\]|http://\[::1\][:/]*)
+      ;;
+    http://*)
+      echo "embercline-install: EMBERCLINE_RAW_BASE must use https:// for non-loopback host: $EMBERCLINE_RAW_BASE" >&2
+      exit 1
+      ;;
+    *)
+      echo "embercline-install: EMBERCLINE_RAW_BASE must use https:// (or http:// for loopback): $EMBERCLINE_RAW_BASE" >&2
+      exit 1
+      ;;
+  esac
+fi
 
 if ! command -v node >/dev/null 2>&1; then
   echo "embercline-install: node (>= 24) is required but not found in PATH" >&2
   exit 1
 fi
-
-NODE_MAJOR="$(node -p 'Number(process.versions.node.split(".")[0])')"
-if [ "$NODE_MAJOR" -lt 24 ]; then
-  echo "embercline-install: Node.js >= 24 is required (found v$(node -p 'process.versions.node'))" >&2
-  exit 1
-fi
-
-ORIGIN="$(EMBERCLINE_CFG_URL="$URL" node -e '
-const raw = process.env.EMBERCLINE_CFG_URL;
-let u;
-try {
-  u = new URL(raw);
-} catch {
-  process.stderr.write(`embercline-install: invalid URL: ${raw}\n`);
-  process.exit(1);
-}
-if (u.protocol !== "http:" && u.protocol !== "https:") {
-  process.stderr.write(`embercline-install: URL must use http or https protocol: ${raw}\n`);
-  process.exit(1);
-}
-const host = u.hostname.toLowerCase().replace(/\.+$/, "");
-const isReserved =
-  host === "example.com" ||
-  host === "example.net" ||
-  host === "example.org" ||
-  host.endsWith(".example.com") ||
-  host.endsWith(".example.net") ||
-  host.endsWith(".example.org") ||
-  host === "example" ||
-  host.endsWith(".example") ||
-  host === "invalid" ||
-  host.endsWith(".invalid");
-if (isReserved) {
-  process.stderr.write(`embercline-install: URL uses a reserved RFC 2606 example/invalid host (${host}); pass your actual Embercline endpoint URL\n`);
-  process.exit(1);
-}
-process.stdout.write(u.origin);
-')"
 
 if [ -z "${HOME:-}" ]; then
   echo "embercline-install: HOME is not set" >&2
@@ -189,7 +174,119 @@ INSTALL_DIR="${EMBERCLINE_INSTALL_DIR:-$HOME/.local/share/embercline}"
 CONFIG_FILE="${EMBERCLINE_CONFIG_FILE:-$HOME/.config/embercline/config.json}"
 HOOKS_FILE="${AGY_HOOKS_FILE:-$HOME/.gemini/config/hooks.json}"
 
-mkdir -p "$INSTALL_DIR"
+VALIDATED="$(EMBERCLINE_CFG_URL="$URL" \
+EMBERCLINE_CHK_RAW_BASE="${EMBERCLINE_RAW_BASE:-}" \
+EMBERCLINE_CHK_INSTALL_DIR="$INSTALL_DIR" \
+EMBERCLINE_CHK_CONFIG_FILE="$CONFIG_FILE" \
+EMBERCLINE_CHK_HOOKS_FILE="$HOOKS_FILE" \
+node -e '
+const major = Number(process.versions.node.split(".")[0]);
+if (major < 24) {
+  process.stderr.write(`embercline-install: Node.js >= 24 is required (found v${process.versions.node})\n`);
+  process.exit(1);
+}
+const controlRe = /[\x00-\x1f\x7f]/;
+for (const [label, value] of [
+  ["EMBERCLINE_INSTALL_DIR", process.env.EMBERCLINE_CHK_INSTALL_DIR],
+  ["EMBERCLINE_CONFIG_FILE", process.env.EMBERCLINE_CHK_CONFIG_FILE],
+  ["AGY_HOOKS_FILE", process.env.EMBERCLINE_CHK_HOOKS_FILE],
+]) {
+  if (!value || controlRe.test(value)) {
+    process.stderr.write(`embercline-install: ${label} contains disallowed control characters or is empty\n`);
+    process.exit(1);
+  }
+}
+function validateUrl(raw, label) {
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    process.stderr.write(`embercline-install: invalid ${label}: ${raw}\n`);
+    process.exit(1);
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    process.stderr.write(`embercline-install: ${label} must use https:// (or http:// for loopback): ${raw}\n`);
+    process.exit(1);
+  }
+  const host = u.hostname.toLowerCase().replace(/\.+$/, "");
+  const isLoopback =
+    host === "127.0.0.1" ||
+    host === "localhost" ||
+    host === "[::1]" ||
+    host === "::1";
+  if (u.protocol === "http:" && !isLoopback) {
+    process.stderr.write(`embercline-install: ${label} must use https:// for non-loopback host (${host}): ${raw}\n`);
+    process.exit(1);
+  }
+  const isReserved =
+    host === "example.com" ||
+    host === "example.net" ||
+    host === "example.org" ||
+    host.endsWith(".example.com") ||
+    host.endsWith(".example.net") ||
+    host.endsWith(".example.org") ||
+    host === "example" ||
+    host.endsWith(".example") ||
+    host === "invalid" ||
+    host.endsWith(".invalid");
+  if (isReserved) {
+    process.stderr.write(`embercline-install: ${label} uses a reserved RFC 2606 example/invalid host (${host})\n`);
+    process.exit(1);
+  }
+  return u;
+}
+const u = validateUrl(process.env.EMBERCLINE_CFG_URL, "URL");
+const rawBase = process.env.EMBERCLINE_CHK_RAW_BASE;
+const resolvedRawBase = rawBase
+  ? validateUrl(rawBase, "EMBERCLINE_RAW_BASE").toString().replace(/\/+$/, "")
+  : `${u.origin}/client`;
+const rand = require("node:crypto").randomBytes(8).toString("hex");
+process.stdout.write(`${resolvedRawBase}\n${rand}`);
+')"
+
+RAW_BASE="$(printf '%s\n' "$VALIDATED" | sed -n '1p')"
+INSTALL_RAND="$(printf '%s\n' "$VALIDATED" | sed -n '2p')"
+
+(umask 077 && mkdir -p "$INSTALL_DIR")
+
+install_file_atomic() {
+  mode_kind="$1"
+  src_or_url="$2"
+  dest="$3"
+  file_mode="$4"
+  tmp="${dest}.${$}.${INSTALL_RAND}.tmp"
+  if [ "$mode_kind" = "copy" ]; then
+    if ! (umask 077 && cp "$src_or_url" "$tmp"); then
+      rm -f "$tmp"
+      echo "embercline-install: failed to copy $src_or_url" >&2
+      exit 1
+    fi
+  else
+    case "$src_or_url" in
+      https://*)
+        if ! (umask 077 && curl -fsSL --proto =https --proto-redir =https "$src_or_url" -o "$tmp"); then
+          rm -f "$tmp"
+          echo "embercline-install: failed to download $src_or_url" >&2
+          exit 1
+        fi
+        ;;
+      *)
+        if ! (umask 077 && curl -fsSL --proto =http --max-redirs 0 "$src_or_url" -o "$tmp"); then
+          rm -f "$tmp"
+          echo "embercline-install: failed to download $src_or_url" >&2
+          exit 1
+        fi
+        ;;
+    esac
+  fi
+  if [ ! -s "$tmp" ]; then
+    rm -f "$tmp"
+    echo "embercline-install: fetched file is empty: $src_or_url" >&2
+    exit 1
+  fi
+  chmod "$file_mode" "$tmp"
+  mv "$tmp" "$dest"
+}
 
 SCRIPT_DIR=""
 if [ -n "${0:-}" ] && [ -f "$0" ]; then
@@ -197,23 +294,16 @@ if [ -n "${0:-}" ] && [ -f "$0" ]; then
 fi
 
 if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/filter.mjs" ] && [ -f "$SCRIPT_DIR/embercline-hook.mjs" ]; then
-  cp "$SCRIPT_DIR/filter.mjs" "$INSTALL_DIR/filter.mjs"
-  cp "$SCRIPT_DIR/embercline-hook.mjs" "$INSTALL_DIR/embercline-hook.mjs"
+  install_file_atomic copy "$SCRIPT_DIR/filter.mjs" "$INSTALL_DIR/filter.mjs" 600
+  install_file_atomic copy "$SCRIPT_DIR/embercline-hook.mjs" "$INSTALL_DIR/embercline-hook.mjs" 755
 else
-  if [ -n "${EMBERCLINE_RAW_BASE:-}" ]; then
-    RAW_BASE="${EMBERCLINE_RAW_BASE%/}"
-  else
-    RAW_BASE="${ORIGIN}/client"
-  fi
   if ! command -v curl >/dev/null 2>&1; then
     echo "embercline-install: curl is required to download client files from $RAW_BASE" >&2
     exit 1
   fi
-  curl -fsSL "$RAW_BASE/filter.mjs" -o "$INSTALL_DIR/filter.mjs"
-  curl -fsSL "$RAW_BASE/embercline-hook.mjs" -o "$INSTALL_DIR/embercline-hook.mjs"
+  install_file_atomic curl "$RAW_BASE/filter.mjs" "$INSTALL_DIR/filter.mjs" 600
+  install_file_atomic curl "$RAW_BASE/embercline-hook.mjs" "$INSTALL_DIR/embercline-hook.mjs" 755
 fi
-
-chmod 755 "$INSTALL_DIR/embercline-hook.mjs"
 
 EMBERCLINE_CFG_FILE="$CONFIG_FILE" \
 EMBERCLINE_CFG_URL="$URL" \
@@ -221,6 +311,7 @@ EMBERCLINE_HOOKS_FILE="$HOOKS_FILE" \
 EMBERCLINE_HOOK_SCRIPT="$INSTALL_DIR/embercline-hook.mjs" \
 EMBERCLINE_NO_HOOK="$NO_HOOK" \
 node -e '
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 
@@ -230,12 +321,24 @@ const hooksFile = process.env.EMBERCLINE_HOOKS_FILE;
 const hookScript = process.env.EMBERCLINE_HOOK_SCRIPT;
 const noHook = process.env.EMBERCLINE_NO_HOOK === "1";
 
-// Validate URL strictly before writing config
+const controlRe = /[\x00-\x1f\x7f]/;
+if (!hookScript || controlRe.test(hookScript)) {
+  throw new Error("Hook script path contains disallowed control characters");
+}
+
 const parsedUrl = new URL(url);
 if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
-  throw new Error("URL must use http or https protocol");
+  throw new Error("URL must use https:// (or http:// for loopback)");
 }
 const host = parsedUrl.hostname.toLowerCase().replace(/\.+$/, "");
+const isLoopback =
+  host === "127.0.0.1" ||
+  host === "localhost" ||
+  host === "[::1]" ||
+  host === "::1";
+if (parsedUrl.protocol === "http:" && !isLoopback) {
+  throw new Error(`URL must use https:// for non-loopback host (${host})`);
+}
 if (
   host === "example.com" ||
   host === "example.net" ||
@@ -252,11 +355,27 @@ if (
 }
 const normalizedUrl = parsedUrl.toString().replace(/\/+$/, "");
 
+function shellSingleQuote(value) {
+  return `\x27${value.replace(/\x27/g, "\x27\\\x27\x27")}\x27`;
+}
+
 function writeJsonAtomic(filePath, data) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
-  fs.renameSync(tmpPath, filePath);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
 }
 
 writeJsonAtomic(configFile, { url: normalizedUrl });
@@ -278,7 +397,7 @@ if (!noHook) {
     Stop: [
       {
         type: "command",
-        command: `node "${hookScript}" --hook`,
+        command: `node ${shellSingleQuote(hookScript)} --hook`,
         timeout: 5,
       },
     ],

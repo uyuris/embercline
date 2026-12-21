@@ -12,8 +12,12 @@ export const BASE_MODEL_RE = /^[a-z0-9][a-z0-9._-]{0,62}[a-z0-9]$/;
 export const ROUTE_RE = /^[a-z0-9][a-z0-9._-]{1,31}$/;
 const UNSIGNED_INT_RE = /^\d+$/;
 
+export const DEFAULT_ROUTE = "custom";
+export const MAX_BATCH_OBSERVATIONS = 64;
+
 const ALLOWED_POST_BODY_KEYS: ReadonlySet<string> = new Set([
   "observation",
+  "observations",
   "query",
 ]);
 const ALLOWED_OBSERVATION_KEYS: ReadonlySet<string> = new Set([
@@ -22,6 +26,8 @@ const ALLOWED_OBSERVATION_KEYS: ReadonlySet<string> = new Set([
   "gap_seconds",
   "cache_hit",
   "read_ratio_band",
+  "input_tokens",
+  "cache_read_tokens",
 ]);
 const ALLOWED_JSON_QUERY_KEYS: ReadonlySet<string> = new Set([
   "resolution_minutes",
@@ -139,6 +145,41 @@ function assertPlainObject(
   return value as Record<string, unknown>;
 }
 
+function validateNonNegativeSafeInt(raw: unknown, field: string): number {
+  if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 0) {
+    throw new ValidationError(`${field} must be a non-negative integer`);
+  }
+  return raw;
+}
+
+function classifyReadRatioBandFromTokens(
+  cacheReadTokens: bigint,
+  totalTokens: bigint,
+): ReadRatioBand {
+  if (cacheReadTokens <= 0n) {
+    return "0";
+  }
+  if (4n * cacheReadTokens < totalTokens) {
+    return "1_25";
+  }
+  if (2n * cacheReadTokens <= totalTokens) {
+    return "25_50";
+  }
+  if (4n * cacheReadTokens < 3n * totalTokens) {
+    return "50_75";
+  }
+  return "75_100";
+}
+
+function validateReadRatioBand(raw: unknown): ReadRatioBand {
+  if (typeof raw !== "string" || !READ_RATIO_BAND_SET.has(raw)) {
+    throw new ValidationError(
+      `read_ratio_band must be one of: ${READ_RATIO_BANDS.join(", ")}`,
+    );
+  }
+  return raw as ReadRatioBand;
+}
+
 export function validateObservationInput(
   raw: unknown,
   cfContinent?: unknown,
@@ -150,32 +191,84 @@ export function validateObservationInput(
     }
   }
   const model = normalizeBaseModel(obj.model);
-  const route = validateRoute(obj.route);
-
-  if (
-    typeof obj.read_ratio_band !== "string" ||
-    !READ_RATIO_BAND_SET.has(obj.read_ratio_band)
-  ) {
-    throw new ValidationError(
-      `read_ratio_band must be one of: ${READ_RATIO_BANDS.join(", ")}`,
-    );
-  }
-  const readRatioBand = obj.read_ratio_band as ReadRatioBand;
-
+  const route =
+    obj.route === undefined ? DEFAULT_ROUTE : validateRoute(obj.route);
   const gapSeconds = validateIntegerInRange(
     obj.gap_seconds,
     "gap_seconds",
     0,
     3600,
   );
-  if (typeof obj.cache_hit !== "boolean") {
-    throw new ValidationError("cache_hit must be a boolean");
-  }
-  const isHighBand = readRatioBand === "50_75" || readRatioBand === "75_100";
-  if (obj.cache_hit !== isHighBand) {
-    throw new ValidationError(
-      `cache_hit (${String(obj.cache_hit)}) is inconsistent with read_ratio_band (${readRatioBand})`,
+
+  const hasInputTokens = obj.input_tokens !== undefined;
+  const hasCacheReadTokens = obj.cache_read_tokens !== undefined;
+  const hasCacheHit = obj.cache_hit !== undefined;
+  const hasReadRatioBand = obj.read_ratio_band !== undefined;
+
+  let cacheHit: boolean;
+  let readRatioBand: ReadRatioBand;
+
+  if (hasInputTokens || hasCacheReadTokens) {
+    if (!hasInputTokens || !hasCacheReadTokens) {
+      throw new ValidationError(
+        "input_tokens and cache_read_tokens must both be provided together",
+      );
+    }
+    const inputTokens = validateNonNegativeSafeInt(
+      obj.input_tokens,
+      "input_tokens",
     );
+    const cacheReadTokens = validateNonNegativeSafeInt(
+      obj.cache_read_tokens,
+      "cache_read_tokens",
+    );
+    const totalTokens = BigInt(inputTokens) + BigInt(cacheReadTokens);
+    if (totalTokens <= 0n) {
+      throw new ValidationError(
+        "input_tokens + cache_read_tokens must be greater than 0",
+      );
+    }
+    const readBig = BigInt(cacheReadTokens);
+    cacheHit = 2n * readBig > totalTokens;
+    readRatioBand = classifyReadRatioBandFromTokens(readBig, totalTokens);
+
+    if (hasCacheHit) {
+      if (typeof obj.cache_hit !== "boolean") {
+        throw new ValidationError("cache_hit must be a boolean");
+      }
+      if (obj.cache_hit !== cacheHit) {
+        throw new ValidationError(
+          `cache_hit (${String(obj.cache_hit)}) is inconsistent with token counts`,
+        );
+      }
+    }
+    if (hasReadRatioBand) {
+      const providedBand = validateReadRatioBand(obj.read_ratio_band);
+      if (providedBand !== readRatioBand) {
+        throw new ValidationError(
+          `read_ratio_band (${providedBand}) is inconsistent with token counts (${readRatioBand})`,
+        );
+      }
+    }
+  } else {
+    if (typeof obj.cache_hit !== "boolean") {
+      throw new ValidationError(
+        "observation requires cache_hit (boolean) or both input_tokens and cache_read_tokens",
+      );
+    }
+    cacheHit = obj.cache_hit;
+    if (hasReadRatioBand) {
+      readRatioBand = validateReadRatioBand(obj.read_ratio_band);
+      const isHighBand =
+        readRatioBand === "50_75" || readRatioBand === "75_100";
+      if (cacheHit !== isHighBand) {
+        throw new ValidationError(
+          `cache_hit (${String(cacheHit)}) is inconsistent with read_ratio_band (${readRatioBand})`,
+        );
+      }
+    } else {
+      readRatioBand = cacheHit ? "75_100" : "0";
+    }
   }
 
   return {
@@ -185,23 +278,52 @@ export function validateObservationInput(
     read_ratio_band: readRatioBand,
     gap_seconds: gapSeconds,
     gap_minute: gapSeconds === 3600 ? 59 : Math.floor(gapSeconds / 60),
-    cache_hit: obj.cache_hit,
+    cache_hit: cacheHit,
   };
 }
 
 export function validateObservationRequestBody(
   raw: unknown,
   cfContinent?: unknown,
-): { observation: NormalizedObservation; query: WeatherQuery } {
+): { observations: NormalizedObservation[]; query: WeatherQuery | null } {
   const obj = assertPlainObject(raw, "Request body");
   for (const key of Object.keys(obj)) {
     if (!ALLOWED_POST_BODY_KEYS.has(key)) {
       throw new ValidationError(`unknown request field: ${key}`);
     }
   }
-  const observation = validateObservationInput(obj.observation, cfContinent);
-  const query = validateWeatherQueryFromJson(obj.query);
-  return { observation, query };
+
+  const hasSingle = obj.observation !== undefined;
+  const hasBatch = obj.observations !== undefined;
+  if (hasSingle === hasBatch) {
+    throw new ValidationError(
+      "Request body must specify exactly one of observation or observations",
+    );
+  }
+
+  let observations: NormalizedObservation[];
+  if (hasSingle) {
+    observations = [validateObservationInput(obj.observation, cfContinent)];
+  } else {
+    if (!Array.isArray(obj.observations)) {
+      throw new ValidationError("observations must be a JSON array");
+    }
+    if (
+      obj.observations.length < 1 ||
+      obj.observations.length > MAX_BATCH_OBSERVATIONS
+    ) {
+      throw new ValidationError(
+        `observations must contain between 1 and ${MAX_BATCH_OBSERVATIONS} items`,
+      );
+    }
+    observations = obj.observations.map((item) =>
+      validateObservationInput(item, cfContinent),
+    );
+  }
+
+  const query =
+    obj.query === undefined ? null : validateWeatherQueryFromJson(obj.query);
+  return { observations, query };
 }
 
 export function validateWeatherQueryFromJson(raw: unknown): WeatherQuery {

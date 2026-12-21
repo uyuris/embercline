@@ -12,10 +12,12 @@ export type CoarseRegion = (typeof COARSE_REGIONS)[number];
 
 export interface ObservationInput {
   model: string;
-  route: string;
-  read_ratio_band: ReadRatioBand;
+  route?: string;
   gap_seconds: number;
-  cache_hit: boolean;
+  cache_hit?: boolean;
+  read_ratio_band?: ReadRatioBand;
+  input_tokens?: number;
+  cache_read_tokens?: number;
 }
 
 export interface NormalizedObservation {
@@ -77,9 +79,11 @@ export interface WeatherSnapshot {
 
 export interface ObservationResponse {
   accepted: true;
+  accepted_count: number;
   normalized_model: string;
+  normalized_models: string[];
   region: CoarseRegion;
-  snapshot: WeatherSnapshot;
+  snapshot?: WeatherSnapshot;
 }
 
 export interface CircuitBreakerOpenBody {

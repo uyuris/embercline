@@ -14,6 +14,7 @@ import {
   defaultRateLimiter,
   extractClientIp,
   GET_WEATHER_LIMIT,
+  InvalidClientIpError,
   POST_OBSERVATIONS_LIMIT,
 } from "./rate-limit.ts";
 import {
@@ -28,10 +29,20 @@ export type { Env } from "./types.ts";
 export { EmberclineWeatherDO } from "./weather-do.ts";
 
 const GLOBAL_DO_NAME = "global";
-export const MAX_POST_BODY_BYTES = 4096;
+export const MAX_POST_BODY_BYTES = 16384;
 export const WEATHER_EDGE_CACHE_TTL_SECONDS = 20;
 export const RING_EDGE_CACHE_URL =
   "https://embercline.internal/__edge_cache/ring_slots_v1";
+
+const SECURITY_HEADERS: ReadonlyArray<readonly [string, string]> = [
+  [
+    "Content-Security-Policy",
+    "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+  ],
+  ["X-Content-Type-Options", "nosniff"],
+  ["X-Frame-Options", "DENY"],
+  ["Referrer-Policy", "no-referrer"],
+];
 
 interface RequestWithCf extends Request {
   cf?: {
@@ -45,11 +56,26 @@ export interface WorkerHandlerOptions {
   rateLimiter?: ClientRateLimiter;
 }
 
-function withApiCors(response: Response): Response {
+function withSecurityHeaders(response: Response): Response {
+  const headers = new Headers(response.headers);
+  for (const [key, value] of SECURITY_HEADERS) {
+    headers.set(key, value);
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+function withReadCors(response: Response): Response {
   const headers = new Headers(response.headers);
   headers.set("Access-Control-Allow-Origin", "*");
   if (headers.has("Retry-After")) {
     headers.set("Access-Control-Expose-Headers", "Retry-After");
+  }
+  for (const [key, value] of SECURITY_HEADERS) {
+    headers.set(key, value);
   }
   return new Response(response.body, {
     status: response.status,
@@ -59,15 +85,17 @@ function withApiCors(response: Response): Response {
 }
 
 function buildOptionsResponse(): Response {
-  return new Response(null, {
-    status: 204,
-    headers: {
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-      "Access-Control-Allow-Headers": "Content-Type, Accept",
-      "Access-Control-Max-Age": "86400",
-    },
-  });
+  return withSecurityHeaders(
+    new Response(null, {
+      status: 204,
+      headers: {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, Accept",
+        "Access-Control-Max-Age": "86400",
+      },
+    }),
+  );
 }
 
 function jsonError(status: number, error: string, message: string): Response {
@@ -168,7 +196,6 @@ async function handleDoCircuitTripIfNeeded(
 
 async function loadRingPayloadWithEdgeCache(
   env: Env,
-  nowMs: number,
   cache: Cache | undefined,
   ctx?: ExecutionContext,
 ): Promise<
@@ -197,12 +224,11 @@ async function loadRingPayloadWithEdgeCache(
     method: "GET",
   });
 
-  const checked = await handleDoCircuitTripIfNeeded(doResponse, nowMs, cache);
-  if (checked.status !== 200) {
-    return { ok: false, response: checked };
+  if (doResponse.status !== 200) {
+    return { ok: false, response: doResponse };
   }
 
-  const ringText = await checked.text();
+  const ringText = await doResponse.text();
   let parsedRing: unknown;
   try {
     parsedRing = JSON.parse(ringText);
@@ -232,6 +258,29 @@ async function loadRingPayloadWithEdgeCache(
   return { ok: true, payload: parsedRing };
 }
 
+function isJsonContentType(request: Request): boolean {
+  const raw = request.headers.get("Content-Type");
+  if (raw === null) {
+    return false;
+  }
+  const mediaType = raw.split(";", 1)[0]?.trim().toLowerCase();
+  return mediaType === "application/json";
+}
+
+function isDisallowedBrowserPost(request: Request): boolean {
+  if (request.headers.has("Origin")) {
+    return true;
+  }
+  const secFetchSite = request.headers.get("Sec-Fetch-Site");
+  if (secFetchSite !== null) {
+    const normalized = secFetchSite.trim().toLowerCase();
+    if (normalized !== "same-origin" && normalized !== "none") {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function handlePostObservation(
   request: RequestWithCf,
   env: Env,
@@ -239,6 +288,22 @@ async function handlePostObservation(
   cache: Cache | undefined,
   rateLimiter: ClientRateLimiter,
 ): Promise<Response> {
+  if (isDisallowedBrowserPost(request)) {
+    return jsonError(
+      403,
+      "forbidden",
+      "Cross-origin or cross-site browser POST requests are not allowed",
+    );
+  }
+
+  if (!isJsonContentType(request)) {
+    return jsonError(
+      415,
+      "unsupported_media_type",
+      "Content-Type must be application/json",
+    );
+  }
+
   const blocked = await checkEdgeCircuitBreaker(nowMs, cache);
   if (blocked) {
     return blocked;
@@ -260,7 +325,7 @@ async function handlePostObservation(
     return jsonError(400, "invalid_request", "Request body must be valid JSON");
   }
 
-  const { observation, query } = validateObservationRequestBody(
+  const { observations, query } = validateObservationRequestBody(
     parsedBody,
     request.cf?.continent,
   );
@@ -280,7 +345,7 @@ async function handlePostObservation(
   const doResponse = await stub.fetch("https://do.internal/observe", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ observation, query }),
+    body: JSON.stringify({ observations, query }),
   });
 
   const checked = await handleDoCircuitTripIfNeeded(doResponse, nowMs, cache);
@@ -307,11 +372,6 @@ async function handleGetWeather(
   rateLimiter: ClientRateLimiter,
   ctx?: ExecutionContext,
 ): Promise<Response> {
-  const blocked = await checkEdgeCircuitBreaker(nowMs, cache);
-  if (blocked) {
-    return blocked;
-  }
-
   const query = validateWeatherQueryFromSearchParams(url.searchParams);
 
   const clientIp = extractClientIp(request);
@@ -329,7 +389,7 @@ async function handleGetWeather(
     env.EMBERCLINE_MIN_SERIES_SAMPLES,
   );
 
-  const ringResult = await loadRingPayloadWithEdgeCache(env, nowMs, cache, ctx);
+  const ringResult = await loadRingPayloadWithEdgeCache(env, cache, ctx);
   if (!ringResult.ok) {
     return ringResult.response;
   }
@@ -369,7 +429,7 @@ export function createWorkerHandler(options?: WorkerHandlerOptions) {
             return buildOptionsResponse();
           }
           if (request.method !== "GET") {
-            return withApiCors(
+            return withReadCors(
               jsonError(
                 405,
                 "method_not_allowed",
@@ -377,7 +437,7 @@ export function createWorkerHandler(options?: WorkerHandlerOptions) {
               ),
             );
           }
-          return withApiCors(
+          return withReadCors(
             Response.json({ ok: true, service: "embercline" }),
           );
         }
@@ -387,7 +447,7 @@ export function createWorkerHandler(options?: WorkerHandlerOptions) {
             return buildOptionsResponse();
           }
           if (request.method !== "POST") {
-            return withApiCors(
+            return withReadCors(
               jsonError(
                 405,
                 "method_not_allowed",
@@ -396,7 +456,7 @@ export function createWorkerHandler(options?: WorkerHandlerOptions) {
             );
           }
           try {
-            return withApiCors(
+            return withSecurityHeaders(
               await handlePostObservation(
                 request as RequestWithCf,
                 env,
@@ -406,8 +466,13 @@ export function createWorkerHandler(options?: WorkerHandlerOptions) {
               ),
             );
           } catch (err) {
-            if (err instanceof ValidationError) {
-              return withApiCors(jsonError(err.status, err.code, err.message));
+            if (
+              err instanceof ValidationError ||
+              err instanceof InvalidClientIpError
+            ) {
+              return withSecurityHeaders(
+                jsonError(err.status, err.code, err.message),
+              );
             }
             throw err;
           }
@@ -418,7 +483,7 @@ export function createWorkerHandler(options?: WorkerHandlerOptions) {
             return buildOptionsResponse();
           }
           if (request.method !== "GET") {
-            return withApiCors(
+            return withReadCors(
               jsonError(
                 405,
                 "method_not_allowed",
@@ -427,7 +492,7 @@ export function createWorkerHandler(options?: WorkerHandlerOptions) {
             );
           }
           try {
-            return withApiCors(
+            return withReadCors(
               await handleGetWeather(
                 request,
                 url,
@@ -439,32 +504,50 @@ export function createWorkerHandler(options?: WorkerHandlerOptions) {
               ),
             );
           } catch (err) {
-            if (err instanceof ValidationError) {
-              return withApiCors(jsonError(err.status, err.code, err.message));
+            if (
+              err instanceof ValidationError ||
+              err instanceof InvalidClientIpError
+            ) {
+              return withReadCors(jsonError(err.status, err.code, err.message));
             }
             throw err;
           }
         }
 
         if (url.pathname.startsWith("/api/v1/")) {
-          return withApiCors(
+          return withReadCors(
             jsonError(404, "not_found", "Unknown API endpoint"),
           );
         }
 
         if (url.pathname.startsWith("/api/")) {
-          return jsonError(404, "not_found", "Unknown API endpoint");
+          return withSecurityHeaders(
+            jsonError(404, "not_found", "Unknown API endpoint"),
+          );
         }
 
         if (env.ASSETS) {
           return env.ASSETS.fetch(request);
         }
 
-        return jsonError(404, "not_found", "Not Found");
+        return withSecurityHeaders(jsonError(404, "not_found", "Not Found"));
       } catch {
-        return withApiCors(
-          jsonError(500, "internal_error", "Internal server error"),
+        let isPostObservations = false;
+        try {
+          isPostObservations =
+            request.method === "POST" &&
+            new URL(request.url).pathname === "/api/v1/observations";
+        } catch {
+          // ignore invalid URL
+        }
+        const errRes = jsonError(
+          500,
+          "internal_error",
+          "Internal server error",
         );
+        return isPostObservations
+          ? withSecurityHeaders(errRes)
+          : withReadCors(errRes);
       }
     },
   };

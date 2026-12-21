@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
+  statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
@@ -13,14 +16,31 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import {
+  acquireStateLock,
+  buildRecordObservation,
+  fetchWeatherSnapshot,
+  LOCK_STALE_TTL_MS,
+  MAX_STDIN_BYTES,
+  parseArgs,
+  postRecordObservation,
+  probeAndCleanStaleLock,
+  releaseStateLock,
+  runDefaultMode,
+  runMain,
+  runSend,
+} from "../client/embercline-hook.mjs";
+import {
   BASE_MODEL_RE as CLIENT_BASE_MODEL_RE,
   EFFORT_SUFFIX_RE as CLIENT_EFFORT_SUFFIX_RE,
   ROUTE_RE as CLIENT_ROUTE_RE,
   classifyReadRatioBand,
   normalizeBaseModel as clientNormalizeBaseModel,
   evaluateTranscriptPairs,
+  isLoopbackHost,
   MAX_FUTURE_SKEW_SECONDS,
   MAX_GAP_SECONDS,
+  normalizeEndpointUrl,
+  scanTranscriptTail,
   validateWeatherQueryParams,
 } from "../client/filter.mjs";
 import {
@@ -34,7 +54,9 @@ import {
 } from "../src/index.ts";
 import {
   BASE_MODEL_RE,
+  DEFAULT_ROUTE,
   EFFORT_SUFFIX_RE,
+  MAX_BATCH_OBSERVATIONS,
   normalizeBaseModel,
   ROUTE_RE,
   ValidationError,
@@ -46,22 +68,29 @@ import {
 import {
   ClientRateLimiter,
   GET_WEATHER_LIMIT,
+  InvalidClientIpError,
   MAX_RATE_LIMIT_ENTRIES,
+  normalizeClientIp,
   POST_OBSERVATIONS_LIMIT,
 } from "../src/rate-limit.ts";
 import {
   buildWeatherSnapshot,
-  CardinalityLimitError,
   createEmptyRingSlots,
   MIN_PUBLIC_SERIES_SAMPLES,
   parseMinSeriesSamples,
   RING_SLOT_COUNT,
   recordRingObservation,
 } from "../src/ring-aggregator.ts";
-import type { Env, WeatherSnapshot } from "../src/types.ts";
+import type {
+  Env,
+  ObservationResponse,
+  WeatherSnapshot,
+} from "../src/types.ts";
 import {
   ALARM_FLUSH_DELAY_MS,
+  DAILY_WRITE_CAP,
   EmberclineWeatherDO,
+  MONTHLY_WRITE_CAP,
 } from "../src/weather-do.ts";
 import { aggregateModelHeatmaps } from "../web/src/heatmap.ts";
 
@@ -499,11 +528,157 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     );
 
     // Fail-fast on invalid EMBERCLINE_MIN_SERIES_SAMPLES
-    assert.equal(parseMinSeriesSamples(undefined), MIN_PUBLIC_SERIES_SAMPLES);
+    assert.equal(MIN_PUBLIC_SERIES_SAMPLES, 1);
+    assert.equal(parseMinSeriesSamples(undefined), 1);
     assert.equal(parseMinSeriesSamples("5"), 5);
     for (const badEnv of ["", "0", "-1", "1.5", "abc", " 3"]) {
       assert.throws(() => parseMinSeriesSamples(badEnv));
     }
+
+    // Minimal 3-field boolean form (route defaults to "custom", read_ratio_band inferred)
+    const minHit = validateObservationInput(
+      { model: "gpt-5-high", gap_seconds: 90, cache_hit: true },
+      "EU",
+    );
+    assert.deepEqual(minHit, {
+      model: "gpt-5",
+      region: "EUR",
+      route: DEFAULT_ROUTE,
+      read_ratio_band: "75_100",
+      gap_seconds: 90,
+      gap_minute: 1,
+      cache_hit: true,
+    });
+    const minMiss = validateObservationInput(
+      { model: "gpt-5", gap_seconds: 30, cache_hit: false },
+      "AS",
+    );
+    assert.equal(minMiss.route, "custom");
+    assert.equal(minMiss.read_ratio_band, "0");
+
+    // Raw token form: 50% exact is miss ("25_50"), >50% is hit ("50_75"), boundaries verified
+    const rawExact50 = validateObservationInput(
+      {
+        model: "gpt-5",
+        gap_seconds: 60,
+        input_tokens: 500,
+        cache_read_tokens: 500,
+      },
+      "AS",
+    );
+    assert.equal(rawExact50.cache_hit, false);
+    assert.equal(rawExact50.read_ratio_band, "25_50");
+    assert.equal(rawExact50.route, "custom");
+
+    const rawAbove50 = validateObservationInput(
+      {
+        model: "gpt-5",
+        route: "sdk-a",
+        gap_seconds: 60,
+        input_tokens: 499,
+        cache_read_tokens: 501,
+      },
+      "NA",
+    );
+    assert.equal(rawAbove50.cache_hit, true);
+    assert.equal(rawAbove50.read_ratio_band, "50_75");
+    assert.equal(rawAbove50.route, "sdk-a");
+
+    // Raw token form with matching explicit cache_hit/read_ratio_band passes; mismatch fails
+    const rawWithMatching = validateObservationInput(
+      {
+        model: "gpt-5",
+        gap_seconds: 60,
+        input_tokens: 250,
+        cache_read_tokens: 750,
+        cache_hit: true,
+        read_ratio_band: "75_100",
+      },
+      "AS",
+    );
+    assert.equal(rawWithMatching.cache_hit, true);
+    assert.equal(rawWithMatching.read_ratio_band, "75_100");
+
+    for (const badRaw of [
+      { model: "gpt-5", gap_seconds: 60, input_tokens: 100 },
+      { model: "gpt-5", gap_seconds: 60, cache_read_tokens: 100 },
+      {
+        model: "gpt-5",
+        gap_seconds: 60,
+        input_tokens: 0,
+        cache_read_tokens: 0,
+      },
+      {
+        model: "gpt-5",
+        gap_seconds: 60,
+        input_tokens: -1,
+        cache_read_tokens: 100,
+      },
+      {
+        model: "gpt-5",
+        gap_seconds: 60,
+        input_tokens: 100.5,
+        cache_read_tokens: 100,
+      },
+      {
+        model: "gpt-5",
+        gap_seconds: 60,
+        input_tokens: 500,
+        cache_read_tokens: 500,
+        cache_hit: true,
+      },
+      {
+        model: "gpt-5",
+        gap_seconds: 60,
+        input_tokens: 500,
+        cache_read_tokens: 500,
+        read_ratio_band: "50_75",
+      },
+      { model: "gpt-5", gap_seconds: 60 },
+    ]) {
+      assert.throws(
+        () => validateObservationInput(badRaw, "AS"),
+        ValidationError,
+      );
+    }
+
+    // Batch / single exclusivity and bounds (1..64)
+    assert.equal(MAX_BATCH_OBSERVATIONS, 64);
+    assert.throws(
+      () => validateObservationRequestBody({}, "AS"),
+      ValidationError,
+    );
+    assert.throws(
+      () =>
+        validateObservationRequestBody(
+          {
+            observation: { model: "gpt-5", gap_seconds: 60, cache_hit: true },
+            observations: [
+              { model: "gpt-5", gap_seconds: 60, cache_hit: true },
+            ],
+          },
+          "AS",
+        ),
+      ValidationError,
+    );
+    assert.throws(
+      () => validateObservationRequestBody({ observations: [] }, "AS"),
+      ValidationError,
+    );
+    assert.throws(
+      () =>
+        validateObservationRequestBody(
+          {
+            observations: Array.from({ length: 65 }, () => ({
+              model: "gpt-5",
+              gap_seconds: 60,
+              cache_hit: true,
+            })),
+          },
+          "AS",
+        ),
+      ValidationError,
+    );
 
     // Inconsistent cache_hit vs read_ratio_band rejected (both directions)
     assert.throws(
@@ -721,20 +896,29 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     assert.deepEqual(postFilteredSnapshot, getFilteredSnapshot);
     assert.deepEqual(Object.keys(postFilteredSnapshot), Object.keys(snapshot));
 
-    // Default minSeriesSamples=3 hides unestablished 1-sample route ("custom-harness") consistently
-    const publicSnapshot = buildWeatherSnapshot(
+    // Default MIN_PUBLIC_SERIES_SAMPLES=1 includes 1-sample route ("custom-harness") immediately,
+    // while explicit minSeriesSamples=3 override hides unestablished <3 route consistently.
+    const defaultPublicSnapshot = buildWeatherSnapshot(
       slots,
       validateWeatherQueryFromJson(undefined),
       nowMs,
     );
-    assert.deepEqual(publicSnapshot.available_models, ["gemini-4-neon"]);
-    assert.deepEqual(publicSnapshot.available_routes, ["agy-cli"]);
-    assert.deepEqual(publicSnapshot.available_regions, ["APAC"]);
-    assert.equal(publicSnapshot.series.length, 1);
-    assert.equal(publicSnapshot.total_samples, 7);
+    assert.deepEqual(defaultPublicSnapshot, snapshot);
+
+    const threshold3Snapshot = buildWeatherSnapshot(
+      slots,
+      validateWeatherQueryFromJson(undefined),
+      nowMs,
+      { minSeriesSamples: 3 },
+    );
+    assert.deepEqual(threshold3Snapshot.available_models, ["gemini-4-neon"]);
+    assert.deepEqual(threshold3Snapshot.available_routes, ["agy-cli"]);
+    assert.deepEqual(threshold3Snapshot.available_regions, ["APAC"]);
+    assert.equal(threshold3Snapshot.series.length, 1);
+    assert.equal(threshold3Snapshot.total_samples, 7);
     assert.equal(
-      publicSnapshot.total_samples,
-      publicSnapshot.series.reduce((sum, s) => sum + s.total_samples, 0),
+      threshold3Snapshot.total_samples,
+      threshold3Snapshot.series.reduce((sum, s) => sum + s.total_samples, 0),
     );
 
     // Verify single-pass scan (at most 60 slot reads) in buildWeatherSnapshot
@@ -1064,136 +1248,149 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       };
     }
 
-    // 1. Cardinality limits: established (>=3) protected, unestablished (<3) evicted, full established -> 429
+    // 1. LFU eviction for MAX_ACTIVE_MODELS, MAX_ACTIVE_ROUTES, and MAX_KEYS_PER_SLOT (zero lockout)
     {
       const slots = createEmptyRingSlots();
       const m = 30_100_000;
-      const establishedModelA = validateObservationInput(
-        {
-          model: "model-est-a",
-          route: "route-est",
-          gap_seconds: 60,
-          cache_hit: true,
-          read_ratio_band: "75_100",
-        },
-        "AS",
-      );
-      const establishedModelB = validateObservationInput(
-        {
-          model: "model-est-b",
-          route: "route-est",
-          gap_seconds: 60,
-          cache_hit: true,
-          read_ratio_band: "75_100",
-        },
-        "AS",
-      );
-      const transientModel = validateObservationInput(
-        {
-          model: "model-transient",
-          route: "route-est",
-          gap_seconds: 60,
-          cache_hit: false,
-          read_ratio_band: "0",
-        },
-        "EU",
-      );
-      const replacementModel = validateObservationInput(
-        {
-          model: "model-new",
-          route: "route-est",
-          gap_seconds: 60,
-          cache_hit: true,
-          read_ratio_band: "75_100",
-        },
-        "NA",
-      );
+      const makeObs = (model: string, route: string, gapSeconds = 60) =>
+        validateObservationInput(
+          { model, route, gap_seconds: gapSeconds, cache_hit: true },
+          "AS",
+        );
 
-      for (let i = 0; i < 3; i += 1) {
-        recordRingObservation(slots, establishedModelA, m, {
+      // Model LFU: model-a (4 samples at m), model-b (3 samples at m-2), model-c (3 samples at m-5), model-d (3 samples at m-5)
+      // At maxActiveModels=3: seed a (4), b (3 at m-2), c (3 at m-5) -> adding d evicts c (tie on 3 samples, older lastMinute m-5)
+      for (let i = 0; i < 4; i += 1) {
+        recordRingObservation(slots, makeObs("model-a", "route-a"), m, {
           maxActiveModels: 3,
-          minSeriesSamples: 3,
-        });
-        recordRingObservation(slots, establishedModelB, m, {
-          maxActiveModels: 3,
-          minSeriesSamples: 3,
         });
       }
-      // 1 sample unestablished model fills the 3rd slot
-      recordRingObservation(slots, transientModel, m, {
+      for (let i = 0; i < 3; i += 1) {
+        recordRingObservation(slots, makeObs("model-b", "route-a"), m - 2, {
+          maxActiveModels: 3,
+        });
+        recordRingObservation(slots, makeObs("model-c", "route-a"), m - 5, {
+          maxActiveModels: 3,
+        });
+      }
+      recordRingObservation(slots, makeObs("model-d", "route-a"), m, {
         maxActiveModels: 3,
-        minSeriesSamples: 3,
       });
-
-      // Unestablished model is hidden from public snapshot (including its EU region)
-      const hiddenSnap = buildWeatherSnapshot(
+      const afterModelEvict = buildWeatherSnapshot(
         slots,
         validateWeatherQueryFromJson(undefined),
         m * 60_000,
       );
-      assert.deepEqual(hiddenSnap.available_models, [
-        "model-est-a",
-        "model-est-b",
+      assert.deepEqual(afterModelEvict.available_models, [
+        "model-a",
+        "model-b",
+        "model-d",
       ]);
-      assert.deepEqual(hiddenSnap.available_regions, ["APAC"]);
-      assert.equal(hiddenSnap.total_samples, 6);
-      assert.equal(
-        hiddenSnap.total_samples,
-        hiddenSnap.series.reduce((sum, s) => sum + s.total_samples, 0),
-      );
 
-      // New model evicts transientModel (1 sample), keeping establishedModelA & B intact
-      recordRingObservation(slots, replacementModel, m, {
-        maxActiveModels: 3,
-        minSeriesSamples: 3,
+      // Tie-break by lexicographical order when both total and lastMinute match
+      const tieSlots = createEmptyRingSlots();
+      recordRingObservation(tieSlots, makeObs("model-z", "route-a"), m, {
+        maxActiveModels: 2,
       });
-      const afterEvict = buildWeatherSnapshot(
-        slots,
+      recordRingObservation(tieSlots, makeObs("model-a", "route-a"), m, {
+        maxActiveModels: 2,
+      });
+      recordRingObservation(tieSlots, makeObs("model-m", "route-a"), m, {
+        maxActiveModels: 2,
+      });
+      const afterLexEvict = buildWeatherSnapshot(
+        tieSlots,
         validateWeatherQueryFromJson(undefined),
         m * 60_000,
-        { minSeriesSamples: 1 },
       );
-      assert.deepEqual(afterEvict.available_models, [
-        "model-est-a",
-        "model-est-b",
-        "model-new",
+      assert.deepEqual(afterLexEvict.available_models, ["model-m", "model-z"]);
+
+      // Route LFU eviction when MAX_ACTIVE_ROUTES is full
+      const routeSlots = createEmptyRingSlots();
+      for (let i = 0; i < 3; i += 1) {
+        recordRingObservation(routeSlots, makeObs("model-a", "route-hot"), m, {
+          maxActiveRoutes: 2,
+        });
+      }
+      recordRingObservation(
+        routeSlots,
+        makeObs("model-a", "route-cold"),
+        m - 1,
+        { maxActiveRoutes: 2 },
+      );
+      recordRingObservation(routeSlots, makeObs("model-a", "route-new"), m, {
+        maxActiveRoutes: 2,
+      });
+      const afterRouteEvict = buildWeatherSnapshot(
+        routeSlots,
+        validateWeatherQueryFromJson(undefined),
+        m * 60_000,
+      );
+      assert.deepEqual(afterRouteEvict.available_routes, [
+        "route-hot",
+        "route-new",
       ]);
 
-      // Promote model-new to established (3 samples), then 4th new model must fail with CardinalityLimitError
-      recordRingObservation(slots, replacementModel, m, {
-        maxActiveModels: 3,
-        minSeriesSamples: 3,
-      });
-      recordRingObservation(slots, replacementModel, m, {
-        maxActiveModels: 3,
-        minSeriesSamples: 3,
-      });
-      assert.throws(
-        () =>
-          recordRingObservation(
-            slots,
-            validateObservationInput(
-              {
-                model: "model-overflow",
-                route: "route-est",
-                gap_seconds: 60,
-                cache_hit: true,
-                read_ratio_band: "75_100",
-              },
-              "AS",
-            ),
-            m,
-            { maxActiveModels: 3, minSeriesSamples: 3 },
-          ),
-        CardinalityLimitError,
+      // Slot key LFU eviction when MAX_KEYS_PER_SLOT is full
+      const keySlots = createEmptyRingSlots();
+      // Key gap=60 has 3 samples across m-1 and m; key gap=120 has 1 sample at m
+      recordRingObservation(
+        keySlots,
+        makeObs("model-a", "route-a", 60),
+        m - 1,
+        {
+          maxKeysPerSlot: 2,
+        },
       );
+      recordRingObservation(
+        keySlots,
+        makeObs("model-a", "route-a", 60),
+        m - 1,
+        {
+          maxKeysPerSlot: 2,
+        },
+      );
+      recordRingObservation(keySlots, makeObs("model-a", "route-a", 60), m, {
+        maxKeysPerSlot: 2,
+      });
+      recordRingObservation(keySlots, makeObs("model-a", "route-a", 120), m, {
+        maxKeysPerSlot: 2,
+      });
+      // 3rd key in same slot evicts gap=120 (total 1) and keeps gap=60 (total 3)
+      const mutatedSlotIdx = recordRingObservation(
+        keySlots,
+        makeObs("model-a", "route-a", 180),
+        m,
+        { maxKeysPerSlot: 2 },
+      );
+      const slotCounts = keySlots[mutatedSlotIdx]?.counts ?? {};
+      assert.equal(Object.keys(slotCounts).length, 2);
+      assert.ok("model-a|APAC|route-a|1" in slotCounts);
+      assert.ok("model-a|APAC|route-a|3" in slotCounts);
+      assert.ok(!("model-a|APAC|route-a|2" in slotCounts));
     }
 
-    // 2. Worker + DO end-to-end: OPTIONS/CORS, 413, 400 unknown keys, single edge cache, alarm flush, rate limit
+    // 2. Worker + DO end-to-end: security headers, browser POST blocking, CORS, batch/minimal/raw POST,
+    //    413 (16 KiB), 415, 403, single edge cache, alarm flush, IPv6 /64 rate limit, write-only circuit breaker
+    assert.equal(MAX_POST_BODY_BYTES, 16384);
+    assert.equal(POST_OBSERVATIONS_LIMIT, 40);
+    assert.equal(DAILY_WRITE_CAP, 450_000);
+    assert.equal(MONTHLY_WRITE_CAP, 13_500_000);
+
+    const assertSecurityHeaders = (res: Response) => {
+      assert.equal(
+        res.headers.get("Content-Security-Policy"),
+        "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+      );
+      assert.equal(res.headers.get("X-Content-Type-Options"), "nosniff");
+      assert.equal(res.headers.get("X-Frame-Options"), "DENY");
+      assert.equal(res.headers.get("Referrer-Policy"), "no-referrer");
+    };
+
     const mockStorage = createMockDoState();
     const doInstance = new EmberclineWeatherDO(mockStorage.state, undefined, {
-      dailyRequestCap: 1000,
-      monthlyRequestCap: 10000,
+      dailyWriteCap: 1000,
+      monthlyWriteCap: 10000,
       now: () => clockMs,
     });
     const { env, getDoFetchCount } = createEnvForDo(doInstance);
@@ -1204,7 +1401,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       rateLimiter,
     });
 
-    // OPTIONS preflight on all 3 /api/v1/* endpoints -> 204 + CORS, 0 DO calls
+    // OPTIONS preflight on all 3 /api/v1/* endpoints -> 204 + read-only CORS + security headers, 0 DO calls
     for (const path of [
       "/api/v1/health",
       "/api/v1/observations",
@@ -1218,23 +1415,25 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       assert.equal(optRes.headers.get("Access-Control-Allow-Origin"), "*");
       assert.equal(
         optRes.headers.get("Access-Control-Allow-Methods"),
-        "GET, POST, OPTIONS",
+        "GET, HEAD, OPTIONS",
       );
       assert.equal(
         optRes.headers.get("Access-Control-Allow-Headers"),
         "Content-Type, Accept",
       );
       assert.equal(optRes.headers.get("Access-Control-Max-Age"), "86400");
+      assertSecurityHeaders(optRes);
     }
     assert.equal(getDoFetchCount(), 0);
 
-    // Health + 404 + 405 all carry Access-Control-Allow-Origin: *
+    // Health + 404 + 405 all carry read CORS + security headers
     const healthRes = await worker.fetch(
       new Request("https://embercline.test/api/v1/health"),
       env,
     );
     assert.equal(healthRes.status, 200);
     assert.equal(healthRes.headers.get("Access-Control-Allow-Origin"), "*");
+    assertSecurityHeaders(healthRes);
 
     const unknownApiRes = await worker.fetch(
       new Request("https://embercline.test/api/v1/nope"),
@@ -1242,6 +1441,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     );
     assert.equal(unknownApiRes.status, 404);
     assert.equal(unknownApiRes.headers.get("Access-Control-Allow-Origin"), "*");
+    assertSecurityHeaders(unknownApiRes);
 
     const badMethodRes = await worker.fetch(
       new Request("https://embercline.test/api/v1/weather", { method: "POST" }),
@@ -1249,8 +1449,84 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     );
     assert.equal(badMethodRes.status, 405);
     assert.equal(badMethodRes.headers.get("Access-Control-Allow-Origin"), "*");
+    assertSecurityHeaders(badMethodRes);
 
-    // 413 Payload Too Large (> 4096 bytes) via Content-Length and via actual body, 0 DO calls
+    // 415 Unsupported Media Type on missing or non-JSON Content-Type; no ACAO on POST
+    const res415Missing = await worker.fetch(
+      new Request("https://embercline.test/api/v1/observations", {
+        method: "POST",
+        body: JSON.stringify({
+          observation: { model: "gpt-5", gap_seconds: 60, cache_hit: true },
+        }),
+      }),
+      env,
+    );
+    assert.equal(res415Missing.status, 415);
+    assert.equal(
+      res415Missing.headers.get("Access-Control-Allow-Origin"),
+      null,
+    );
+    assertSecurityHeaders(res415Missing);
+    assert.equal(
+      ((await res415Missing.json()) as { error: string }).error,
+      "unsupported_media_type",
+    );
+
+    const res415Text = await worker.fetch(
+      new Request("https://embercline.test/api/v1/observations", {
+        method: "POST",
+        headers: { "Content-Type": "text/plain; charset=utf-8" },
+        body: "{}",
+      }),
+      env,
+    );
+    assert.equal(res415Text.status, 415);
+    assert.equal(res415Text.headers.get("Access-Control-Allow-Origin"), null);
+    assertSecurityHeaders(res415Text);
+
+    // 403 Forbidden on browser Origin or cross-site/same-site Sec-Fetch-Site; no ACAO
+    const res403Origin = await worker.fetch(
+      new Request("https://embercline.test/api/v1/observations", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://evil.example",
+        },
+        body: JSON.stringify({
+          observation: { model: "gpt-5", gap_seconds: 60, cache_hit: true },
+        }),
+      }),
+      env,
+    );
+    assert.equal(res403Origin.status, 403);
+    assert.equal(res403Origin.headers.get("Access-Control-Allow-Origin"), null);
+    assertSecurityHeaders(res403Origin);
+    assert.equal(
+      ((await res403Origin.json()) as { error: string }).error,
+      "forbidden",
+    );
+
+    const res403CrossSite = await worker.fetch(
+      new Request("https://embercline.test/api/v1/observations", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Sec-Fetch-Site": "cross-site",
+        },
+        body: JSON.stringify({
+          observation: { model: "gpt-5", gap_seconds: 60, cache_hit: true },
+        }),
+      }),
+      env,
+    );
+    assert.equal(res403CrossSite.status, 403);
+    assert.equal(
+      res403CrossSite.headers.get("Access-Control-Allow-Origin"),
+      null,
+    );
+    assertSecurityHeaders(res403CrossSite);
+
+    // 413 Payload Too Large (> 16384 bytes) via Content-Length and via actual body, 0 DO calls, no ACAO
     const oversizedBody = JSON.stringify({
       observation: {
         model: "gpt-5",
@@ -1273,7 +1549,8 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       env,
     );
     assert.equal(res413Header.status, 413);
-    assert.equal(res413Header.headers.get("Access-Control-Allow-Origin"), "*");
+    assert.equal(res413Header.headers.get("Access-Control-Allow-Origin"), null);
+    assertSecurityHeaders(res413Header);
     assert.equal(
       ((await res413Header.json()) as { error: string }).error,
       "payload_too_large",
@@ -1288,10 +1565,11 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       env,
     );
     assert.equal(res413Actual.status, 413);
-    assert.equal(res413Actual.headers.get("Access-Control-Allow-Origin"), "*");
+    assert.equal(res413Actual.headers.get("Access-Control-Allow-Origin"), null);
+    assertSecurityHeaders(res413Actual);
     assert.equal(getDoFetchCount(), 0);
 
-    // 400 unknown keys on POST top-level, POST query, and GET search params -> 0 DO calls
+    // 400 unknown keys on POST top-level, batch atomic rejection, and GET search params -> 0 DO calls
     const res400Top = await worker.fetch(
       new Request("https://embercline.test/api/v1/observations", {
         method: "POST",
@@ -1310,7 +1588,24 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       env,
     );
     assert.equal(res400Top.status, 400);
-    assert.equal(res400Top.headers.get("Access-Control-Allow-Origin"), "*");
+    assert.equal(res400Top.headers.get("Access-Control-Allow-Origin"), null);
+    assertSecurityHeaders(res400Top);
+
+    const res400BatchPartial = await worker.fetch(
+      new Request("https://embercline.test/api/v1/observations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          observations: [
+            { model: "gpt-5", gap_seconds: 60, cache_hit: true },
+            { model: "bad/model", gap_seconds: 60, cache_hit: true },
+          ],
+        }),
+      }),
+      env,
+    );
+    assert.equal(res400BatchPartial.status, 400);
+    assert.equal(getDoFetchCount(), 0);
 
     const res400Get = await worker.fetch(
       new Request("https://embercline.test/api/v1/weather?unknown=1"),
@@ -1318,58 +1613,124 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     );
     assert.equal(res400Get.status, 400);
     assert.equal(res400Get.headers.get("Access-Control-Allow-Origin"), "*");
+    assertSecurityHeaders(res400Get);
     assert.equal(getDoFetchCount(), 0);
 
-    // Seed 3 observations for gpt-5/agy-cli + 3 for claude-opus-4/custom-cli within the SAME minute
+    // Seed observations using minimal 3-field, raw tokens, batch, and with/without query
     // First POST flushes immediately; subsequent POSTs in the same minute schedule DO alarm (nowMs + 15s)
-    const postObs = async (
-      model: string,
-      route: string,
-      gapSeconds: number,
-      hit: boolean,
-    ) => {
+    const postPayload = async (
+      payload: Record<string, unknown>,
+      headers?: Record<string, string>,
+    ): Promise<ObservationResponse> => {
       const req = new Request("https://embercline.test/api/v1/observations", {
         method: "POST",
         headers: {
-          "Content-Type": "application/json",
+          "Content-Type": "application/json; charset=utf-8",
           "CF-Connecting-IP": "198.51.100.1",
+          ...headers,
         },
-        body: JSON.stringify({
-          observation: {
-            model,
-            route,
-            gap_seconds: gapSeconds,
-            cache_hit: hit,
-            read_ratio_band: hit ? "75_100" : "0",
-          },
-        }),
+        body: JSON.stringify(payload),
       });
       Object.defineProperty(req, "cf", { value: { continent: "AS" } });
       const res = await worker.fetch(req, env);
       assert.equal(res.status, 200);
-      assert.equal(res.headers.get("Access-Control-Allow-Origin"), "*");
-      return res.json();
+      assert.equal(res.headers.get("Access-Control-Allow-Origin"), null);
+      assertSecurityHeaders(res);
+      return (await res.json()) as ObservationResponse;
     };
 
-    await postObs("gpt-5-high", "agy-cli", 60, true);
+    // 1st POST: minimal 3-field without query -> lightweight response without snapshot key
+    const minRes = await postPayload(
+      {
+        observation: { model: "gpt-5-high", gap_seconds: 60, cache_hit: true },
+      },
+      { "Sec-Fetch-Site": "none" },
+    );
+    assert.equal(minRes.accepted, true);
+    assert.equal(minRes.accepted_count, 1);
+    assert.equal(minRes.normalized_model, "gpt-5");
+    assert.deepEqual(minRes.normalized_models, ["gpt-5"]);
+    assert.equal(minRes.region, "APAC");
+    assert.equal("snapshot" in minRes, false);
     assert.equal(mockStorage.getAlarmAtMs(), null); // first write flushed immediately
-    await postObs("gpt-5-high", "agy-cli", 60, true);
+
+    // 2nd POST: batch of 5 observations (mix of raw tokens & explicit route) in 1 DO call, without query
+    const batchRes = await postPayload({
+      observations: [
+        {
+          model: "gpt-5-high",
+          route: "agy-cli",
+          gap_seconds: 60,
+          input_tokens: 200,
+          cache_read_tokens: 800,
+        },
+        {
+          model: "gpt-5-high",
+          route: "agy-cli",
+          gap_seconds: 120,
+          input_tokens: 500,
+          cache_read_tokens: 500, // exact 50% -> miss
+        },
+        {
+          model: "claude-opus-4-medium",
+          route: "custom-cli",
+          gap_seconds: 60,
+          cache_hit: true,
+        },
+        {
+          model: "claude-opus-4-medium",
+          route: "custom-cli",
+          gap_seconds: 60,
+          input_tokens: 499,
+          cache_read_tokens: 501, // >50% -> hit
+        },
+        {
+          model: "claude-opus-4-medium",
+          route: "custom-cli",
+          gap_seconds: 60,
+          cache_hit: false,
+        },
+      ],
+    });
+    assert.equal(batchRes.accepted, true);
+    assert.equal(batchRes.accepted_count, 5);
+    assert.equal(batchRes.normalized_model, "claude-opus-4");
+    assert.deepEqual(batchRes.normalized_models, ["gpt-5", "claude-opus-4"]);
+    assert.equal("snapshot" in batchRes, false);
     const scheduledAlarm = mockStorage.getAlarmAtMs();
     assert.equal(scheduledAlarm, clockMs + ALARM_FLUSH_DELAY_MS);
-    await postObs("gpt-5-high", "agy-cli", 120, false);
-    await postObs("claude-opus-4-medium", "custom-cli", 60, true);
-    await postObs("claude-opus-4-medium", "custom-cli", 60, true);
-    await postObs("claude-opus-4-medium", "custom-cli", 60, false);
-    // Single unestablished model (1 sample) must NOT appear in GET /api/v1/weather
-    await postObs("one-off-model", "agy-cli", 60, true);
-    assert.equal(getDoFetchCount(), 7);
+
+    // 3rd POST: single 1-sample model WITH query: {} -> returns snapshot including the 1-sample model immediately!
+    const singleWithQuery = await postPayload({
+      observation: {
+        model: "one-off-model",
+        route: "agy-cli",
+        gap_seconds: 60,
+        cache_hit: true,
+      },
+      query: {},
+    });
+    assert.equal(singleWithQuery.accepted_count, 1);
+    assert.ok(singleWithQuery.snapshot);
+    assert.deepEqual(singleWithQuery.snapshot.available_models, [
+      "claude-opus-4",
+      "gpt-5",
+      "one-off-model",
+    ]);
+    assert.deepEqual(singleWithQuery.snapshot.available_routes, [
+      "agy-cli",
+      "custom",
+      "custom-cli",
+    ]);
+    assert.equal(singleWithQuery.snapshot.total_samples, 7);
+    assert.equal(getDoFetchCount(), 3); // 3 POSTs (1 + 5 + 1 = 7 observations) -> only 3 DO calls!
 
     // Trigger DO alarm() and verify a brand-new DO booted from the same SQLite recovers all 7 observations
     await doInstance.alarm();
     mockStorage.clearAlarm();
     const restoredDo = new EmberclineWeatherDO(mockStorage.state, undefined, {
-      dailyRequestCap: 1000,
-      monthlyRequestCap: 10000,
+      dailyWriteCap: 1000,
+      monthlyWriteCap: 10000,
       now: () => clockMs,
     });
     const restoredRingRes = await restoredDo.fetch(
@@ -1401,15 +1762,24 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     );
     assert.equal(getAllRes.status, 200);
     assert.equal(getAllRes.headers.get("Access-Control-Allow-Origin"), "*");
+    assertSecurityHeaders(getAllRes);
     assert.equal(
       getAllRes.headers.get("Cache-Control"),
       "public, max-age=20, s-maxage=20",
     );
     assert.equal(getDoFetchCount(), doCallsBeforeWeather + 1);
     const allSnap = (await getAllRes.json()) as WeatherSnapshot;
-    assert.deepEqual(allSnap.available_models, ["claude-opus-4", "gpt-5"]);
-    assert.deepEqual(allSnap.available_routes, ["agy-cli", "custom-cli"]);
-    assert.equal(allSnap.total_samples, 6);
+    assert.deepEqual(allSnap.available_models, [
+      "claude-opus-4",
+      "gpt-5",
+      "one-off-model",
+    ]);
+    assert.deepEqual(allSnap.available_routes, [
+      "agy-cli",
+      "custom",
+      "custom-cli",
+    ]);
+    assert.equal(allSnap.total_samples, 7);
 
     // Different model & route queries within 20s TTL -> 0 additional DO calls
     clockMs += 5_000;
@@ -1426,7 +1796,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     const gptSnap = (await getGptRes.json()) as WeatherSnapshot;
     assert.equal(gptSnap.filters.model, "gpt-5");
     assert.equal(gptSnap.filters.route, "agy-cli");
-    assert.equal(gptSnap.total_samples, 3);
+    assert.equal(gptSnap.total_samples, 2);
     assert.equal(gptSnap.series.length, 1);
 
     const getClaudeRes = await worker.fetch(
@@ -1474,7 +1844,144 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       false,
     );
 
-    // 3. Client rate limit: 120 GET / 60s -> 121st returns 429 + Retry-After + CORS Expose-Headers with 0 DO calls
+    // 3. IPv6 /64 normalization & IPv4-mapped IPv6 separation + client rate limit
+    assert.equal(
+      normalizeClientIp("2001:db8:0:1::1"),
+      "2001:0db8:0000:0001::/64",
+    );
+    assert.equal(
+      normalizeClientIp("2001:0DB8:0000:0001:abcd:ef01:2345:6789"),
+      "2001:0db8:0000:0001::/64",
+    );
+    assert.equal(
+      normalizeClientIp("2001:db8:0:2::1"),
+      "2001:0db8:0000:0002::/64",
+    );
+    assert.equal(normalizeClientIp("::ffff:198.51.100.10"), "198.51.100.10");
+    assert.equal(normalizeClientIp("::ffff:c633:640a"), "198.51.100.10");
+    assert.equal(normalizeClientIp("::ffff:198.51.100.11"), "198.51.100.11");
+    for (const badIp of ["", "   ", "2001:db8::bad::1", "2001:db8:zzzz::1"]) {
+      assert.throws(() => normalizeClientIp(badIp), InvalidClientIpError);
+    }
+
+    // Malformed IPv6 CF-Connecting-IP fails fast with 400 (0 DO calls, never silently bucketed)
+    const malformedIpDoBefore = getDoFetchCount();
+    const malformedPostRes = await worker.fetch(
+      new Request("https://embercline.test/api/v1/observations", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "2001:db8::bad::1",
+        },
+        body: JSON.stringify({
+          observation: { model: "gpt-5", gap_seconds: 60, cache_hit: true },
+        }),
+      }),
+      env,
+    );
+    assert.equal(malformedPostRes.status, 400);
+    assert.equal(
+      malformedPostRes.headers.get("Access-Control-Allow-Origin"),
+      null,
+    );
+    assertSecurityHeaders(malformedPostRes);
+    const malformedGetRes = await worker.fetch(
+      new Request("https://embercline.test/api/v1/weather", {
+        headers: { "CF-Connecting-IP": "2001:db8::bad::1" },
+      }),
+      env,
+    );
+    assert.equal(malformedGetRes.status, 400);
+    assert.equal(
+      malformedGetRes.headers.get("Access-Control-Allow-Origin"),
+      "*",
+    );
+    assertSecurityHeaders(malformedGetRes);
+    assert.equal(getDoFetchCount(), malformedIpDoBefore);
+
+    // Rotating low 64 bits within same IPv6 /64 shares the POST_OBSERVATIONS_LIMIT (40) bucket
+    const ipv6DoBefore = getDoFetchCount();
+    for (let i = 0; i < POST_OBSERVATIONS_LIMIT; i += 1) {
+      const r = await worker.fetch(
+        new Request("https://embercline.test/api/v1/observations", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "CF-Connecting-IP": `2001:db8:abcd:0001::${(i + 1).toString(16)}`,
+          },
+          body: JSON.stringify({
+            observation: { model: "gpt-5", gap_seconds: 60, cache_hit: true },
+          }),
+        }),
+        env,
+      );
+      assert.equal(r.status, 200);
+    }
+    const ipv6Blocked = await worker.fetch(
+      new Request("https://embercline.test/api/v1/observations", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "2001:db8:abcd:0001:ffff:ffff:ffff:ffff",
+        },
+        body: JSON.stringify({
+          observation: { model: "gpt-5", gap_seconds: 60, cache_hit: true },
+        }),
+      }),
+      env,
+    );
+    assert.equal(ipv6Blocked.status, 429);
+    assert.equal(ipv6Blocked.headers.get("Access-Control-Allow-Origin"), null);
+    assertSecurityHeaders(ipv6Blocked);
+    assert.equal(getDoFetchCount(), ipv6DoBefore + POST_OBSERVATIONS_LIMIT);
+
+    // Distinct IPv4-mapped IPv6 addresses do NOT collide in the same bucket
+    for (let i = 0; i < POST_OBSERVATIONS_LIMIT; i += 1) {
+      const r = await worker.fetch(
+        new Request("https://embercline.test/api/v1/observations", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "CF-Connecting-IP": "::ffff:198.51.100.77",
+          },
+          body: JSON.stringify({
+            observation: { model: "gpt-5", gap_seconds: 60, cache_hit: true },
+          }),
+        }),
+        env,
+      );
+      assert.equal(r.status, 200);
+    }
+    const mappedSameBlocked = await worker.fetch(
+      new Request("https://embercline.test/api/v1/observations", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "::ffff:c633:644d", // same IPv4 198.51.100.77 in hex
+        },
+        body: JSON.stringify({
+          observation: { model: "gpt-5", gap_seconds: 60, cache_hit: true },
+        }),
+      }),
+      env,
+    );
+    assert.equal(mappedSameBlocked.status, 429);
+    const mappedOtherAllowed = await worker.fetch(
+      new Request("https://embercline.test/api/v1/observations", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "CF-Connecting-IP": "::ffff:198.51.100.78",
+        },
+        body: JSON.stringify({
+          observation: { model: "gpt-5", gap_seconds: 60, cache_hit: true },
+        }),
+      }),
+      env,
+    );
+    assert.equal(mappedOtherAllowed.status, 200);
+
+    // 120 GET / 60s -> 121st returns 429 + Retry-After + CORS Expose-Headers with 0 DO calls
     const rlClientIp = "203.0.113.55";
     const doCallsBeforeRl = getDoFetchCount();
     for (let i = 0; i < GET_WEATHER_LIMIT; i += 1) {
@@ -1499,6 +2006,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       "Retry-After",
     );
     assert.equal(rlBlockedRes.headers.get("Cache-Control"), "no-store");
+    assertSecurityHeaders(rlBlockedRes);
     const retryAfterHeader = Number(rlBlockedRes.headers.get("Retry-After"));
     assert.ok(Number.isInteger(retryAfterHeader) && retryAfterHeader >= 1);
     const rlBody = (await rlBlockedRes.json()) as {
@@ -1510,19 +2018,167 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     // Rate-limited requests never touched DO
     assert.equal(getDoFetchCount(), doCallsBeforeRl);
 
-    // Verify POST rate limit constant & ClientRateLimiter maxEntries pruning bound (4096 default)
-    assert.equal(POST_OBSERVATIONS_LIMIT, 60);
+    // Verify ClientRateLimiter maxEntries pruning bound (4096 default)
     assert.equal(MAX_RATE_LIMIT_ENTRIES, 4096);
     const boundedLimiter = new ClientRateLimiter({ maxEntries: 4 });
     for (let i = 0; i < 10; i += 1) {
       await boundedLimiter.check(
         "post:observations",
         `198.51.100.${i}`,
-        60,
+        40,
         clockMs,
       );
     }
     assert.ok(boundedLimiter.size <= 4);
+
+    // 3b. Write-only circuit breaker: trips POST -> 503 while GET /api/v1/weather stays 200 (cache hit & miss)
+    {
+      resetEdgeCircuitBreakerMemory();
+      const cbCacheStore = new Map<string, CachedEntry>();
+      const cbCache = {
+        async match(request: RequestInfo | URL): Promise<Response | undefined> {
+          const key =
+            typeof request === "string"
+              ? request
+              : request instanceof URL
+                ? request.toString()
+                : request.url;
+          const entry = cbCacheStore.get(key);
+          if (!entry) return undefined;
+          if (clockMs >= entry.expiresAtMs) {
+            cbCacheStore.delete(key);
+            return undefined;
+          }
+          return new Response(entry.body, {
+            status: entry.status,
+            headers: entry.headers,
+          });
+        },
+        async put(
+          request: RequestInfo | URL,
+          response: Response,
+        ): Promise<void> {
+          const key =
+            typeof request === "string"
+              ? request
+              : request instanceof URL
+                ? request.toString()
+                : request.url;
+          const cc = response.headers.get("Cache-Control") ?? "";
+          const maxAgeMatch = /max-age=(\d+)/.exec(cc);
+          const ttlSec = maxAgeMatch ? Number(maxAgeMatch[1]) : 60;
+          const body = await response.text();
+          const headers: Array<[string, string]> = [];
+          response.headers.forEach((v, k) => {
+            headers.push([k, v]);
+          });
+          cbCacheStore.set(key, {
+            body,
+            status: response.status,
+            headers,
+            expiresAtMs: clockMs + ttlSec * 1000,
+          });
+        },
+        async delete(request: RequestInfo | URL): Promise<boolean> {
+          const key =
+            typeof request === "string"
+              ? request
+              : request instanceof URL
+                ? request.toString()
+                : request.url;
+          return cbCacheStore.delete(key);
+        },
+      } as unknown as Cache;
+
+      const cbStorage = createMockDoState();
+      const cbDo = new EmberclineWeatherDO(cbStorage.state, undefined, {
+        dailyWriteCap: 1,
+        monthlyWriteCap: 100,
+        now: () => clockMs,
+      });
+      const { env: cbEnv, getDoFetchCount: getCbDoCount } =
+        createEnvForDo(cbDo);
+      const cbWorker = createWorkerHandler({
+        now: () => clockMs,
+        getCache: () => cbCache,
+        rateLimiter: new ClientRateLimiter(),
+      });
+
+      // 1st POST succeeds (count = 1)
+      const firstPost = await cbWorker.fetch(
+        new Request("https://embercline.test/api/v1/observations", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            observation: { model: "gpt-5", gap_seconds: 60, cache_hit: true },
+          }),
+        }),
+        cbEnv,
+      );
+      assert.equal(firstPost.status, 200);
+
+      // 2nd POST trips write circuit breaker (count = 2 > 1) -> 503
+      const trippedPost = await cbWorker.fetch(
+        new Request("https://embercline.test/api/v1/observations", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            observation: { model: "gpt-5", gap_seconds: 60, cache_hit: true },
+          }),
+        }),
+        cbEnv,
+      );
+      assert.equal(trippedPost.status, 503);
+      assert.equal(
+        trippedPost.headers.get("Access-Control-Allow-Origin"),
+        null,
+      );
+      assertSecurityHeaders(trippedPost);
+      assert.equal(
+        ((await trippedPost.json()) as { error: string }).error,
+        "circuit_breaker_open",
+      );
+
+      // 3rd POST is short-circuited at edge with 0 DO calls
+      const doCountAfterTrip = getCbDoCount();
+      const edgeBlockedPost = await cbWorker.fetch(
+        new Request("https://embercline.test/api/v1/observations", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            observation: { model: "gpt-5", gap_seconds: 60, cache_hit: true },
+          }),
+        }),
+        cbEnv,
+      );
+      assert.equal(edgeBlockedPost.status, 503);
+      assert.equal(getCbDoCount(), doCountAfterTrip);
+
+      // GET /api/v1/weather on cache MISS still fetches DO /internal/ring and returns 200!
+      const getMissDuringTrip = await cbWorker.fetch(
+        new Request("https://embercline.test/api/v1/weather"),
+        cbEnv,
+      );
+      assert.equal(getMissDuringTrip.status, 200);
+      assert.equal(
+        getMissDuringTrip.headers.get("Access-Control-Allow-Origin"),
+        "*",
+      );
+      assertSecurityHeaders(getMissDuringTrip);
+      const missSnap = (await getMissDuringTrip.json()) as WeatherSnapshot;
+      assert.equal(missSnap.total_samples, 1);
+      assert.equal(getCbDoCount(), doCountAfterTrip + 1);
+
+      // GET /api/v1/weather on cache HIT also returns 200 with 0 DO calls!
+      const getHitDuringTrip = await cbWorker.fetch(
+        new Request("https://embercline.test/api/v1/weather"),
+        cbEnv,
+      );
+      assert.equal(getHitDuringTrip.status, 200);
+      assert.equal(getCbDoCount(), doCountAfterTrip + 1);
+
+      resetEdgeCircuitBreakerMemory();
+    }
 
     // 4. Corrupt SQLite ring_slots row recovery: corrupt row deleted, valid row survives
     const corruptSlotIdx =
@@ -1535,8 +2191,8 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       payload: "{not-valid-json",
     });
     const recoveredDo = new EmberclineWeatherDO(mockStorage.state, undefined, {
-      dailyRequestCap: 1000,
-      monthlyRequestCap: 10000,
+      dailyWriteCap: 1000,
+      monthlyWriteCap: 10000,
       now: () => clockMs,
     });
     const recoveredRes = await recoveredDo.fetch(
@@ -1545,7 +2201,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     assert.equal(recoveredRes.status, 200);
     assert.equal(mockStorage.ringRows.has(corruptSlotIdx), false);
 
-    // 5. Uncaught exceptions in both DO and Worker return JSON 500 + Cache-Control: no-store + CORS
+    // 5. Uncaught exceptions in both DO and Worker return JSON 500 + Cache-Control: no-store + security headers
     const failingStorage = createMockDoState({ throwOnSql: true });
     const failingDo = new EmberclineWeatherDO(failingStorage.state, undefined, {
       now: () => clockMs,
@@ -1571,15 +2227,17 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     assert.equal(worker500.status, 500);
     assert.equal(worker500.headers.get("Cache-Control"), "no-store");
     assert.equal(worker500.headers.get("Access-Control-Allow-Origin"), "*");
+    assertSecurityHeaders(worker500);
     assert.deepEqual(await worker500.json(), {
       error: "internal_error",
       message: "Internal server error",
     });
   });
 
-  it("persists client cursor only after HTTP 2xx, retries unsent observations, and keeps --hook always exit 0 with {}", async () => {
+  it("batches observations (max 64), commits cursors only after HTTP 2xx, supports --record/--detach, and hardens URL/lock/stdin/install.sh", async () => {
     const tmpRoot = mkdtempSync(join(tmpdir(), "embercline-client-test-"));
     const hookScript = join(process.cwd(), "client", "embercline-hook.mjs");
+    const installScript = join(process.cwd(), "client", "install.sh");
     const convId = "11111111-2222-3333-4444-555555555555";
     const transcriptDir = join(
       tmpRoot,
@@ -1592,62 +2250,107 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     );
     mkdirSync(transcriptDir, { recursive: true });
     const transcriptPath = join(transcriptDir, "transcript.jsonl");
-    const statePath = join(tmpRoot, "state.json");
+    const stateDir = join(tmpRoot, "state-dir");
+    const statePath = join(stateDir, "state.json");
     const nowSec = Math.floor(Date.now() / 1000);
     const iso = (sec: number) => new Date(sec * 1000).toISOString();
-    writeFileSync(
-      transcriptPath,
-      `${[
-        JSON.stringify({
-          type: "PLANNER_RESPONSE",
-          step_index: 1,
-          created_at: iso(nowSec - 180),
-          model: "gpt-5-high",
-          input_tokens: 1000,
-          cache_read_tokens: 0,
-        }),
-        JSON.stringify({
-          type: "PLANNER_RESPONSE",
-          step_index: 2,
-          created_at: iso(nowSec - 120),
-          model: "gpt-5-high",
-          input_tokens: 200,
-          cache_read_tokens: 800,
-        }),
-        JSON.stringify({
-          type: "PLANNER_RESPONSE",
-          step_index: 3,
-          created_at: iso(nowSec - 60),
-          model: "gpt-5-high",
-          input_tokens: 100,
-          cache_read_tokens: 900,
-        }),
-      ].join("\n")}\n`,
-      "utf8",
-    );
 
-    const receivedBodies: Array<Record<string, unknown>> = [];
+    // Build 67 PLANNER_RESPONSE rows -> step 1 (first_turn) + 66 accepted observations (steps 2..67)
+    // Chunk 1 = 64 observations (steps 2..65), Chunk 2 = 2 observations (steps 66..67)
+    const rows: string[] = [];
+    for (let step = 1; step <= 67; step += 1) {
+      rows.push(
+        JSON.stringify({
+          type: "PLANNER_RESPONSE",
+          step_index: step,
+          created_at: iso(nowSec - (70 - step) * 10),
+          model: "gpt-5-high",
+          input_tokens: step === 1 ? 1000 : 200,
+          cache_read_tokens: step === 1 ? 0 : 800,
+        }),
+      );
+    }
+    writeFileSync(transcriptPath, `${rows.join("\n")}\n`, "utf8");
+
+    const receivedRequests: Array<{
+      method: string;
+      url: string;
+      body: Record<string, unknown> | null;
+    }> = [];
     let failOnPostNumber = 2;
     let postCounter = 0;
+    let redirectMode = false;
 
     const server = createServer((req, res) => {
+      const reqUrl = req.url ?? "/";
+      if (redirectMode) {
+        res.writeHead(302, {
+          location: "http://127.0.0.1:1/downgraded",
+        });
+        res.end();
+        return;
+      }
+      if (req.method === "GET" && reqUrl === "/empty/filter.mjs") {
+        res.writeHead(200, { "content-type": "text/javascript" });
+        res.end("");
+        return;
+      }
+      if (req.method === "GET" && reqUrl === "/client/filter.mjs") {
+        res.writeHead(200, { "content-type": "text/javascript" });
+        res.end(readFileSync(join(process.cwd(), "client", "filter.mjs")));
+        return;
+      }
+      if (req.method === "GET" && reqUrl === "/client/embercline-hook.mjs") {
+        res.writeHead(200, { "content-type": "text/javascript" });
+        res.end(
+          readFileSync(join(process.cwd(), "client", "embercline-hook.mjs")),
+        );
+        return;
+      }
       const chunks: Buffer[] = [];
       req.on("data", (c) => chunks.push(c));
       req.on("end", () => {
-        postCounter += 1;
-        if (postCounter === failOnPostNumber) {
-          res.writeHead(503, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: "service_unavailable" }));
+        if (req.method === "POST") {
+          postCounter += 1;
+          if (postCounter === failOnPostNumber) {
+            res.writeHead(503, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: "service_unavailable" }));
+            return;
+          }
+          const parsedBody = JSON.parse(
+            Buffer.concat(chunks).toString("utf8"),
+          ) as Record<string, unknown>;
+          receivedRequests.push({
+            method: req.method,
+            url: reqUrl,
+            body: parsedBody,
+          });
+          res.writeHead(200, { "content-type": "application/json" });
+          const resp: Record<string, unknown> = {
+            accepted: true,
+            accepted_count: Array.isArray(parsedBody.observations)
+              ? parsedBody.observations.length
+              : 1,
+          };
+          if ("query" in parsedBody) {
+            resp.snapshot = {
+              generated_at: iso(nowSec),
+              total_samples: 66,
+              filters: parsedBody.query,
+            };
+          }
+          res.end(JSON.stringify(resp));
           return;
         }
-        receivedBodies.push(
-          JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<
-            string,
-            unknown
-          >,
-        );
+        receivedRequests.push({
+          method: req.method ?? "GET",
+          url: reqUrl,
+          body: null,
+        });
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true }));
+        res.end(
+          JSON.stringify({ generated_at: iso(nowSec), total_samples: 0 }),
+        );
       });
     });
 
@@ -1691,6 +2394,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
             child.on("close", (status) => {
               resolve({ status, stdout, stderr });
             });
+            child.stdin.on("error", () => {});
             if (options.input !== undefined) {
               child.stdin.end(options.input);
             } else {
@@ -1699,75 +2403,518 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
           },
         );
 
-      // 1. First --send: obs1 (step 2) -> 200, obs2 (step 3) -> 503 => cursor stops at step 2
-      const send1 = await runHookCli(
-        ["--send", "--transcript", transcriptPath, "--url", baseUrl],
+      const savedAgyHome = process.env.AGY_HOME_DIR;
+      const savedStateFile = process.env.EMBERCLINE_STATE_FILE;
+      process.env.AGY_HOME_DIR = tmpRoot;
+      process.env.EMBERCLINE_STATE_FILE = statePath;
+
+      try {
+        // 1. Batch --send: chunk 1 (64 obs) -> 200, chunk 2 (2 obs) -> 503 => cursor stops at step 65
+        await runSend(transcriptPath, convId, baseUrl);
+        assert.equal(receivedRequests.length, 1);
+        const send1Body = receivedRequests[0]?.body;
+        assert.ok(send1Body && Array.isArray(send1Body.observations));
+        assert.equal(send1Body.observations.length, 64);
+        assert.equal("query" in send1Body, false);
+        const stateAfter1 = JSON.parse(readFileSync(statePath, "utf8")) as {
+          conversations: Record<string, { last_step_index: number }>;
+        };
+        assert.equal(stateAfter1.conversations[convId]?.last_step_index, 65);
+        // Verify 0700 state dir and 0600 state file permissions
+        assert.equal(statSync(stateDir).mode & 0o777, 0o700);
+        assert.equal(statSync(statePath).mode & 0o777, 0o600);
+
+        // 2. Second --send: server recovers -> only chunk 2 (2 obs) resent, cursor advances to step 67
+        failOnPostNumber = -1;
+        await runSend(transcriptPath, convId, baseUrl);
+        assert.equal(receivedRequests.length, 2);
+        const send2Body = receivedRequests[1]?.body;
+        assert.ok(send2Body && Array.isArray(send2Body.observations));
+        assert.equal(send2Body.observations.length, 2);
+        assert.equal("query" in send2Body, false);
+        const stateAfter2 = JSON.parse(readFileSync(statePath, "utf8")) as {
+          conversations: Record<string, { last_step_index: number }>;
+        };
+        assert.equal(stateAfter2.conversations[convId]?.last_step_index, 67);
+
+        // 3. Default mode batching: chunk 1 (64 obs, no query) + final chunk 2 (2 obs, with query) -> returns snapshot
+        const defaultStatePath = join(tmpRoot, "default-state", "state.json");
+        process.env.EMBERCLINE_STATE_FILE = defaultStatePath;
+        const reqCountBeforeDefault = receivedRequests.length;
+        const defaultSnap = await runDefaultMode({
+          endpointUrl: baseUrl,
+          transcriptPath,
+          conversationId: null,
+          validatedQuery: validateWeatherQueryParams({ model: "gpt-5" }),
+        });
+        assert.equal(receivedRequests.length, reqCountBeforeDefault + 2);
+        const defChunk1 = receivedRequests[reqCountBeforeDefault]?.body;
+        const defChunk2 = receivedRequests[reqCountBeforeDefault + 1]?.body;
+        assert.ok(defChunk1 && Array.isArray(defChunk1.observations));
+        assert.ok(defChunk2 && Array.isArray(defChunk2.observations));
+        assert.equal(defChunk1.observations.length, 64);
+        assert.equal("query" in defChunk1, false);
+        assert.equal(defChunk2.observations.length, 2);
+        assert.deepEqual(defChunk2.query, { model: "gpt-5" });
+        assert.equal(defaultSnap.total_samples, 66);
+      } finally {
+        if (savedAgyHome === undefined) {
+          delete process.env.AGY_HOME_DIR;
+        } else {
+          process.env.AGY_HOME_DIR = savedAgyHome;
+        }
+        if (savedStateFile === undefined) {
+          delete process.env.EMBERCLINE_STATE_FILE;
+        } else {
+          process.env.EMBERCLINE_STATE_FILE = savedStateFile;
+        }
+      }
+
+      // 4. --record mode: --hit, --miss + --route, raw tokens, --detach, and fail-fast validation
+      const recHitObs = buildRecordObservation(
+        parseArgs([
+          "--record",
+          "--model",
+          "GPT-5-high",
+          "--gap",
+          "120",
+          "--hit",
+        ]),
+      );
+      const recHitResp = await postRecordObservation(baseUrl, recHitObs);
+      assert.equal(recHitResp.accepted, true);
+      assert.deepEqual(receivedRequests[receivedRequests.length - 1]?.body, {
+        observation: { model: "gpt-5", gap_seconds: 120, cache_hit: true },
+      });
+
+      const recMissObs = buildRecordObservation(
+        parseArgs([
+          "--record",
+          "--model",
+          "claude-opus-4",
+          "--gap",
+          "0",
+          "--miss",
+          "--route",
+          "custom-cli",
+        ]),
+      );
+      const recMissResp = await postRecordObservation(baseUrl, recMissObs);
+      assert.equal(recMissResp.accepted, true);
+      assert.deepEqual(receivedRequests[receivedRequests.length - 1]?.body, {
+        observation: {
+          model: "claude-opus-4",
+          route: "custom-cli",
+          gap_seconds: 0,
+          cache_hit: false,
+        },
+      });
+
+      const recTokensObs = buildRecordObservation(
+        parseArgs([
+          "--record",
+          "--model",
+          "gpt-5",
+          "--gap",
+          "3600",
+          "--input-tokens",
+          "500",
+          "--cache-read-tokens",
+          "500",
+        ]),
+      );
+      const recTokensResp = await postRecordObservation(baseUrl, recTokensObs);
+      assert.equal(recTokensResp.accepted, true);
+      assert.deepEqual(receivedRequests[receivedRequests.length - 1]?.body, {
+        observation: {
+          model: "gpt-5",
+          gap_seconds: 3600,
+          input_tokens: 500,
+          cache_read_tokens: 500,
+        },
+      });
+
+      // --record --detach returns 0 immediately and detached child delivers POST
+      const beforeDetachCount = receivedRequests.length;
+      const recDetach = await runHookCli(
+        [
+          "--record",
+          "--model",
+          "gpt-5",
+          "--gap",
+          "45",
+          "--hit",
+          "--route",
+          "detached-runner",
+          "--url",
+          baseUrl,
+          "--detach",
+        ],
         { env: baseEnv },
       );
-      assert.equal(send1.status, 0);
-      assert.equal(receivedBodies.length, 1);
-      const stateAfter1 = JSON.parse(readFileSync(statePath, "utf8")) as {
-        conversations: Record<string, { last_step_index: number }>;
-      };
-      assert.equal(stateAfter1.conversations[convId]?.last_step_index, 2);
+      assert.equal(recDetach.status, 0);
+      assert.equal(recDetach.stdout, "");
+      const detachDeadline = Date.now() + 5000;
+      while (
+        receivedRequests.length <= beforeDetachCount &&
+        Date.now() < detachDeadline
+      ) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(receivedRequests.length, beforeDetachCount + 1);
+      assert.deepEqual(receivedRequests[receivedRequests.length - 1]?.body, {
+        observation: {
+          model: "gpt-5",
+          route: "detached-runner",
+          gap_seconds: 45,
+          cache_hit: true,
+        },
+      });
 
-      // 2. Second --send: server recovers -> only obs2 (step 3) is resent, cursor advances to step 3
-      failOnPostNumber = -1;
-      const send2 = await runHookCli(
-        ["--send", "--transcript", transcriptPath, "--url", baseUrl],
-        { env: baseEnv },
+      // --record fail-fast cases (validated in-process for speed, 0 HTTP requests)
+      const countBeforeBadRecord = receivedRequests.length;
+      const badRecordCases: string[][] = [
+        ["--record", "--model", "gpt-5", "--gap", "60", "--hit", "--miss"],
+        [
+          "--record",
+          "--model",
+          "gpt-5",
+          "--gap",
+          "60",
+          "--hit",
+          "--input-tokens",
+          "100",
+          "--cache-read-tokens",
+          "100",
+        ],
+        ["--record", "--model", "gpt-5", "--gap", "60"],
+        [
+          "--record",
+          "--model",
+          "gpt-5",
+          "--gap",
+          "60",
+          "--input-tokens",
+          "100",
+        ],
+        [
+          "--record",
+          "--model",
+          "gpt-5",
+          "--gap",
+          "60",
+          "--input-tokens",
+          "0",
+          "--cache-read-tokens",
+          "0",
+        ],
+        ["--record", "--model", "bad/model", "--gap", "60", "--hit"],
+        ["--record", "--model", "gpt-5", "--gap", "3601", "--hit"],
+        [
+          "--record",
+          "--model",
+          "gpt-5",
+          "--gap",
+          "60",
+          "--hit",
+          "--route",
+          "BAD ROUTE",
+        ],
+        ["--record", "--model", "gpt-5", "--gap", "60", "--hit", "--unknown"],
+        ["--record", "--read-only", "--model", "gpt-5", "--gap", "60", "--hit"],
+        [
+          "--record",
+          "--model",
+          "gpt-5",
+          "--gap",
+          "60",
+          "--hit",
+          "--miss",
+          "--detach",
+        ],
+      ];
+      for (const badArgs of badRecordCases) {
+        assert.throws(
+          () => buildRecordObservation(parseArgs(badArgs)),
+          `Expected fail-fast for: ${badArgs.join(" ")}`,
+        );
+      }
+      assert.equal(receivedRequests.length, countBeforeBadRecord);
+
+      // 5. HTTPS mandatory + loopback HTTP only + redirect: "error"
+      assert.equal(isLoopbackHost("127.0.0.1"), true);
+      assert.equal(isLoopbackHost("localhost"), true);
+      assert.equal(isLoopbackHost("[::1]"), true);
+      assert.equal(isLoopbackHost("::1"), true);
+      assert.equal(isLoopbackHost("embercline.uyuris.dev"), false);
+
+      assert.equal(
+        normalizeEndpointUrl("https://embercline.uyuris.dev/"),
+        "https://embercline.uyuris.dev",
       );
-      assert.equal(send2.status, 0);
-      assert.equal(receivedBodies.length, 2);
-      const stateAfter2 = JSON.parse(readFileSync(statePath, "utf8")) as {
-        conversations: Record<string, { last_step_index: number }>;
-      };
-      assert.equal(stateAfter2.conversations[convId]?.last_step_index, 3);
+      assert.equal(
+        normalizeEndpointUrl("http://127.0.0.1:8787"),
+        "http://127.0.0.1:8787",
+      );
+      assert.equal(
+        normalizeEndpointUrl("http://localhost:8787"),
+        "http://localhost:8787",
+      );
+      assert.equal(
+        normalizeEndpointUrl("http://[::1]:8787"),
+        "http://[::1]:8787",
+      );
+      for (const badUrl of [
+        "http://embercline.uyuris.dev",
+        "http://192.168.1.5:8787",
+        "ftp://127.0.0.1:8787",
+        "https://example.com",
+      ]) {
+        assert.throws(() => normalizeEndpointUrl(badUrl));
+      }
 
-      // 3. --hook always emits {}\n and exits 0 under missing config, corrupt config, and invalid stdin
-      const hookMissingCfg = await runHookCli(["--hook"], {
-        env: baseEnv,
-        input: "{}",
-      });
-      assert.equal(hookMissingCfg.status, 0);
-      assert.equal(hookMissingCfg.stdout, "{}\n");
-      assert.equal(hookMissingCfg.stderr, "");
+      redirectMode = true;
+      await assert.rejects(() => postRecordObservation(baseUrl, recHitObs));
+      await assert.rejects(() => fetchWeatherSnapshot(baseUrl, {}));
+      redirectMode = false;
 
-      const corruptCfgPath = join(tmpRoot, "corrupt-config.json");
-      writeFileSync(corruptCfgPath, "{not-json", "utf8");
-      const hookCorruptCfg = await runHookCli(["--hook"], {
-        env: { ...baseEnv, EMBERCLINE_CONFIG_FILE: corruptCfgPath },
-        input: "{}",
-      });
-      assert.equal(hookCorruptCfg.status, 0);
-      assert.equal(hookCorruptCfg.stdout, "{}\n");
-      assert.equal(hookCorruptCfg.stderr, "");
-
+      // 6. --hook always emits {}\n and exits 0 under missing config, corrupt config, invalid stdin, and >64 KiB stdin
       const validCfgPath = join(tmpRoot, "valid-config.json");
       writeFileSync(validCfgPath, JSON.stringify({ url: baseUrl }), "utf8");
-      const hookBadStdin = await runHookCli(["--hook"], {
-        env: { ...baseEnv, EMBERCLINE_CONFIG_FILE: validCfgPath },
-        input: "not-valid-json",
+      const corruptCfgPath = join(tmpRoot, "corrupt-config.json");
+      writeFileSync(corruptCfgPath, "{not-json", "utf8");
+      assert.equal(MAX_STDIN_BYTES, 65_536);
+      const hugePayload = JSON.stringify({
+        transcriptPath,
+        pad: "x".repeat(MAX_STDIN_BYTES + 4096),
       });
-      assert.equal(hookBadStdin.status, 0);
-      assert.equal(hookBadStdin.stdout, "{}\n");
-      assert.equal(hookBadStdin.stderr, "");
+      const [hookMissingCfg, hookCorruptCfg, hookBadStdin, hookOversizeStdin] =
+        await Promise.all([
+          runHookCli(["--hook"], { env: baseEnv, input: "{}" }),
+          runHookCli(["--hook"], {
+            env: { ...baseEnv, EMBERCLINE_CONFIG_FILE: corruptCfgPath },
+            input: "{}",
+          }),
+          runHookCli(["--hook"], {
+            env: { ...baseEnv, EMBERCLINE_CONFIG_FILE: validCfgPath },
+            input: "not-valid-json",
+          }),
+          runHookCli(["--hook"], {
+            env: { ...baseEnv, EMBERCLINE_CONFIG_FILE: validCfgPath },
+            input: hugePayload,
+          }),
+        ]);
+      for (const hr of [
+        hookMissingCfg,
+        hookCorruptCfg,
+        hookBadStdin,
+        hookOversizeStdin,
+      ]) {
+        assert.equal(hr.status, 0);
+        assert.equal(hr.stdout, "{}\n");
+        assert.equal(hr.stderr, "");
+      }
 
-      // 4. Invalid query args & --settings-hash outside --dry-run fail fast without creating state
+      // 7. Invalid query args & --settings-hash outside --dry-run fail fast without creating state
+      const savedStateForCli = process.env.EMBERCLINE_STATE_FILE;
       const freshState = join(tmpRoot, "untouched-state.json");
-      const badQuery = await runHookCli(
-        ["--read-only", "--model", "bad/model", "--url", baseUrl],
-        { env: { ...baseEnv, EMBERCLINE_STATE_FILE: freshState } },
-      );
-      assert.notEqual(badQuery.status, 0);
-      assert.equal(existsSync(freshState), false);
+      process.env.EMBERCLINE_STATE_FILE = freshState;
+      try {
+        await assert.rejects(() =>
+          runMain(["--read-only", "--model", "bad/model", "--url", baseUrl]),
+        );
+        assert.equal(existsSync(freshState), false);
+        await assert.rejects(() =>
+          runMain(["--read-only", "--settings-hash", "abc", "--url", baseUrl]),
+        );
+        assert.equal(existsSync(freshState), false);
+      } finally {
+        if (savedStateForCli === undefined) {
+          delete process.env.EMBERCLINE_STATE_FILE;
+        } else {
+          process.env.EMBERCLINE_STATE_FILE = savedStateForCli;
+        }
+      }
 
-      const badSettingsHash = await runHookCli(
-        ["--read-only", "--settings-hash", "abc", "--url", baseUrl],
-        { env: { ...baseEnv, EMBERCLINE_STATE_FILE: freshState } },
+      // 8. Lock 60s TTL recovery (even with alive PID) and (dev, ino) ownership-checked release
+      assert.equal(LOCK_STALE_TTL_MS, 60_000);
+      const lockTestPath = join(tmpRoot, "lock-test", "state.json.lock");
+      mkdirSync(join(tmpRoot, "lock-test"), { recursive: true });
+      writeFileSync(lockTestPath, `${process.pid}\n`, "utf8");
+      const expiredTime = new Date(Date.now() - LOCK_STALE_TTL_MS - 5000);
+      utimesSync(lockTestPath, expiredTime, expiredTime);
+      probeAndCleanStaleLock(lockTestPath);
+      assert.equal(existsSync(lockTestPath), false);
+
+      const lockId = acquireStateLock(lockTestPath);
+      assert.equal(existsSync(lockTestPath), true);
+      // Simulate another process replacing the lock file with a new inode
+      rmSync(lockTestPath);
+      writeFileSync(lockTestPath, "999999\n", "utf8");
+      const replacementStat = statSync(lockTestPath);
+      assert.notEqual(replacementStat.ino, lockId.ino);
+      // releaseStateLock with old identity must NOT delete the replacement lock
+      releaseStateLock(lockTestPath, lockId);
+      assert.equal(existsSync(lockTestPath), true);
+      assert.equal(readFileSync(lockTestPath, "utf8"), "999999\n");
+      rmSync(lockTestPath);
+
+      // 9. scanTranscriptTail rejects non-regular files (FIFO) without blocking
+      const fifoPath = join(tmpRoot, "test.fifo");
+      const mkfifoRes = spawnSync("mkfifo", [fifoPath], { encoding: "utf8" });
+      assert.equal(mkfifoRes.status, 0);
+      assert.throws(() => scanTranscriptTail(fifoPath), /not a regular file/i);
+
+      const runShell = (
+        cmdArgs: string[],
+        options: { env: NodeJS.ProcessEnv; input?: string },
+      ) =>
+        new Promise<{ status: number | null; stdout: string; stderr: string }>(
+          (resolve, reject) => {
+            const child = spawn("sh", cmdArgs, {
+              env: options.env,
+              stdio: ["pipe", "pipe", "pipe"],
+            });
+            let stdout = "";
+            let stderr = "";
+            child.stdout.setEncoding("utf8");
+            child.stderr.setEncoding("utf8");
+            child.stdout.on("data", (d) => {
+              stdout += d;
+            });
+            child.stderr.on("data", (d) => {
+              stderr += d;
+            });
+            child.on("error", reject);
+            child.on("close", (status) => {
+              resolve({ status, stdout, stderr });
+            });
+            child.stdin.on("error", () => {});
+            if (options.input !== undefined) {
+              child.stdin.end(options.input);
+            } else {
+              child.stdin.end();
+            }
+          },
+        );
+
+      // 10. install.sh hardening: HTTPS/loopback, control-char reject, POSIX single-quote escaping, atomic mv
+      const installScriptText = readFileSync(installScript, "utf8");
+      const atomicDir = join(tmpRoot, "atomic-inst");
+      mkdirSync(atomicDir, { recursive: true });
+      writeFileSync(join(atomicDir, "filter.mjs"), "// original\n", "utf8");
+
+      const pwnMarker = join(tmpRoot, "pwned-marker");
+      const specialDir = join(
+        tmpRoot,
+        `dir "q" $(touch ${pwnMarker}) \`touch ${pwnMarker}\` 's'`,
       );
-      assert.notEqual(badSettingsHash.status, 0);
-      assert.equal(existsSync(freshState), false);
+      const specialCfgDir = join(tmpRoot, "special-cfg");
+      const specialCfg = join(specialCfgDir, "config.json");
+      const specialHooksDir = join(tmpRoot, "special-hooks");
+      const specialHooks = join(specialHooksDir, "hooks.json");
+
+      const [
+        installHttpFail,
+        installRawBaseFail,
+        installCtrlFail,
+        installEmptyFail,
+        installSpecial,
+      ] = await Promise.all([
+        runShell(
+          [installScript, "--url", "http://embercline.uyuris.dev", "--no-hook"],
+          {
+            env: {
+              ...process.env,
+              HOME: tmpRoot,
+              EMBERCLINE_INSTALL_DIR: join(tmpRoot, "inst-http-fail"),
+              EMBERCLINE_CONFIG_FILE: join(
+                tmpRoot,
+                "inst-http-fail",
+                "cfg.json",
+              ),
+            },
+          },
+        ),
+        runShell(["-s", "--", "--url", baseUrl, "--no-hook"], {
+          input: installScriptText,
+          env: {
+            ...process.env,
+            HOME: tmpRoot,
+            EMBERCLINE_RAW_BASE: "http://embercline.uyuris.dev/client",
+            EMBERCLINE_INSTALL_DIR: join(tmpRoot, "inst-raw-fail"),
+            EMBERCLINE_CONFIG_FILE: join(tmpRoot, "inst-raw-fail", "cfg.json"),
+          },
+        }),
+        runShell([installScript, "--url", baseUrl, "--no-hook"], {
+          env: {
+            ...process.env,
+            HOME: tmpRoot,
+            EMBERCLINE_INSTALL_DIR: join(tmpRoot, "bad\npath"),
+            EMBERCLINE_CONFIG_FILE: join(tmpRoot, "ctrl-cfg.json"),
+          },
+        }),
+        runShell(["-s", "--", "--url", baseUrl, "--no-hook"], {
+          input: installScriptText,
+          env: {
+            ...process.env,
+            HOME: tmpRoot,
+            EMBERCLINE_RAW_BASE: `${baseUrl}/empty`,
+            EMBERCLINE_INSTALL_DIR: atomicDir,
+            EMBERCLINE_CONFIG_FILE: join(tmpRoot, "atomic-cfg.json"),
+          },
+        }),
+        runShell([installScript, "--url", baseUrl], {
+          env: {
+            ...process.env,
+            HOME: tmpRoot,
+            EMBERCLINE_INSTALL_DIR: specialDir,
+            EMBERCLINE_CONFIG_FILE: specialCfg,
+            AGY_HOOKS_FILE: specialHooks,
+          },
+        }),
+      ]);
+
+      assert.notEqual(installHttpFail.status, 0);
+      assert.equal(existsSync(join(tmpRoot, "inst-http-fail")), false);
+      assert.notEqual(installRawBaseFail.status, 0);
+      assert.notEqual(installCtrlFail.status, 0);
+      assert.match(installCtrlFail.stderr, /control characters/i);
+      assert.notEqual(installEmptyFail.status, 0);
+      assert.equal(
+        readFileSync(join(atomicDir, "filter.mjs"), "utf8"),
+        "// original\n",
+      );
+      assert.deepEqual(
+        readdirSync(atomicDir).filter((f) => f.endsWith(".tmp")),
+        [],
+      );
+      assert.equal(
+        installSpecial.status,
+        0,
+        `install.sh failed: ${installSpecial.stderr}`,
+      );
+      assert.equal(statSync(specialCfgDir).mode & 0o777, 0o700);
+      assert.equal(statSync(specialCfg).mode & 0o777, 0o600);
+      assert.equal(statSync(specialHooks).mode & 0o777, 0o600);
+      const hooksJson = JSON.parse(readFileSync(specialHooks, "utf8")) as {
+        embercline: { Stop: Array<{ command: string }> };
+      };
+      const hookCmd = hooksJson.embercline.Stop[0]?.command ?? "";
+      assert.ok(hookCmd.startsWith("node '"));
+      assert.ok(hookCmd.endsWith("' --hook"));
+
+      // Execute the generated command through /bin/sh -c and verify no injection occurred
+      const execHook = await runShell(["-c", hookCmd], {
+        input: "{}",
+        env: {
+          ...baseEnv,
+          EMBERCLINE_CONFIG_FILE: specialCfg,
+        },
+      });
+      assert.equal(execHook.status, 0);
+      assert.equal(execHook.stdout, "{}\n");
+      assert.equal(existsSync(pwnMarker), false);
     } finally {
       server.close();
       rmSync(tmpRoot, { recursive: true, force: true });

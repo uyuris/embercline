@@ -1,6 +1,6 @@
 {
   "name": "embercline",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Prompt-cache hit-rate statistics and CLI/API for agy (Antigravity CLI).",
   "license": "MIT",
