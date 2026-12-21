@@ -37,6 +37,39 @@ const LOCK_BACKOFF_MAX_MS = 400;
 const WEATHER_QUERY_KEYS = ["resolution", "window", "model", "region", "route"];
 const UNSIGNED_INT_RE = /^\d+$/;
 const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
+const HELP_TEXT = [
+  "Usage:",
+  "  node embercline-hook.mjs [options] [transcript_path]",
+  "",
+  "Modes:",
+  "  (default)        Reads recent agy transcripts (within 60m, or --transcript),",
+  "                   updates state.json, sends unsent observations via POST",
+  "                   /api/v1/observations to receive WeatherSnapshot JSON in the",
+  "                   same response, or falls back to GET /api/v1/weather when 0",
+  "                   observations are pending. Does not read stdin.",
+  "  --read-only      Fetches WeatherSnapshot JSON via GET /api/v1/weather only.",
+  "                   Does not read transcripts or read/write state.json.",
+  "  --dry-run <path> Evaluates a transcript locally and prints JSON to stdout.",
+  "                   No network requests; does not modify state.json.",
+  "  --hook           Stop hook entrypoint: reads hook JSON from stdin, spawns a",
+  "                   detached --send child, prints {}, and exits 0.",
+  "  --send           Updates state.json and sends unsent observations for",
+  "                   --transcript via POST /api/v1/observations (fail-open).",
+  "  -h, --help       Show this help and exit 0 without network or state access.",
+  "",
+  "Options:",
+  "  --url <url>                Server base URL (overrides EMBERCLINE_URL / config.json)",
+  "  --transcript <path>        Target transcript.jsonl path",
+  "  --conversation-id <uuid>   Lowercase conversation UUID override",
+  "  --resolution <1..10>       Elapsed-time bucket size in minutes (query)",
+  "  --window <5..60>           Aggregation window in minutes (query)",
+  "  --model <name>             Base model filter (query)",
+  "  --region <APAC|NAM|EUR|OTHER>  Region filter (query)",
+  "  --route <name>             Route filter (query)",
+  "  --settings-hash <hash>     Settings hash override (--dry-run only)",
+  "  --now-epoch <sec>          Reference Unix epoch seconds (--dry-run only)",
+  "",
+].join("\n");
 
 /**
  * @param {number} ms
@@ -644,7 +677,7 @@ function discoverFreshTranscripts(nowMs) {
  * @param {string[]} argv
  */
 function parseArgs(argv) {
-  /** @type {"default" | "hook" | "send" | "dry-run" | "read-only"} */
+  /** @type {"default" | "hook" | "send" | "dry-run" | "read-only" | "help"} */
   let mode = "default";
   let modeExplicit = false;
   let transcriptPath = null;
@@ -657,7 +690,7 @@ function parseArgs(argv) {
   const weatherParams = {};
 
   /**
-   * @param {"hook" | "send" | "dry-run" | "read-only"} nextMode
+   * @param {"hook" | "send" | "dry-run" | "read-only" | "help"} nextMode
    * @param {string} flag
    */
   function setMode(nextMode, flag) {
@@ -678,14 +711,16 @@ function parseArgs(argv) {
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--hook") {
+    if (arg === "-h" || arg === "--help") {
+      setMode("help", arg);
+    } else if (arg === "--hook") {
       setMode("hook", arg);
     } else if (arg === "--send") {
       setMode("send", arg);
     } else if (arg === "--dry-run") {
       setMode("dry-run", arg);
       const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith("--")) {
+      if (next !== undefined && !next.startsWith("--") && next !== "-h") {
         if (transcriptPath !== null) {
           throw new Error(`Unexpected positional argument: ${next}`);
         }
@@ -871,7 +906,7 @@ async function postObservationAndPrintSnapshot(
 }
 
 /**
- * Standard give-and-take mode (default when no mode flag is passed):
+ * Default mode (when no mode flag is passed):
  * - Never reads stdin.
  * - Evaluates explicit transcript or auto-discovered fresh transcripts under state lock.
  * - If K >= 1 unsent observations exist, sends 1..K-1 fail-open and the K-th with `{ observation, query }`
@@ -1071,6 +1106,11 @@ function runDetach(
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+
+  if (args.mode === "help") {
+    process.stdout.write(HELP_TEXT);
+    return;
+  }
 
   if (args.nowEpoch !== null && args.mode !== "dry-run") {
     throw new Error("--now-epoch is only supported with --dry-run");

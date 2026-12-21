@@ -2,7 +2,7 @@
   "name": "embercline",
   "version": "0.1.0",
   "private": true,
-  "description": "Public prompt-cache weather observatory for agy (Antigravity CLI) on Cloudflare Workers.",
+  "description": "Prompt-cache hit-rate statistics and CLI/API for agy (Antigravity CLI).",
   "type": "module",
   "packageManager": "pnpm@11.6.0",
   "engines": {

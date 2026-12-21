@@ -2,16 +2,37 @@
 set -eu
 
 usage() {
-  echo "Usage: install.sh --url <EMBERCLINE_URL> (or set EMBERCLINE_URL env)" >&2
+  cat <<'EOF'
+Usage:
+  sh client/install.sh --url <EMBERCLINE_URL> [--no-hook]
+  curl -fsSL "<EMBERCLINE_URL>/install.sh" | sh -s -- --url "<EMBERCLINE_URL>" [--no-hook]
+
+Options:
+  --url <url>   Server base URL (or set EMBERCLINE_URL)
+  --no-hook     Install CLI scripts and config.json only; do not modify hooks.json
+                (to remove an existing hook, delete hooks.embercline in hooks.json)
+  -h, --help    Show this help and exit 0
+
+Paths written:
+  1. ~/.local/share/embercline/{filter.mjs,embercline-hook.mjs}  (EMBERCLINE_INSTALL_DIR)
+  2. ~/.config/embercline/config.json                            (EMBERCLINE_CONFIG_FILE)
+  3. ~/.gemini/config/hooks.json (hooks.embercline Stop hook,    (AGY_HOOKS_FILE)
+     runs background observation send on each agy turn; skipped with --no-hook)
+
+Environment overrides:
+  EMBERCLINE_URL, EMBERCLINE_INSTALL_DIR, EMBERCLINE_CONFIG_FILE,
+  EMBERCLINE_STATE_FILE, AGY_HOOKS_FILE, EMBERCLINE_RAW_BASE
+EOF
 }
 
 URL="${EMBERCLINE_URL:-}"
+NO_HOOK=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --url)
       if [ "$#" -lt 2 ]; then
         echo "embercline-install: missing value for --url" >&2
-        usage
+        usage >&2
         exit 1
       fi
       URL="$2"
@@ -21,13 +42,17 @@ while [ "$#" -gt 0 ]; do
       URL="${1#--url=}"
       shift 1
       ;;
+    --no-hook)
+      NO_HOOK=1
+      shift 1
+      ;;
     -h|--help)
       usage
       exit 0
       ;;
     *)
       echo "embercline-install: unknown argument: $1" >&2
-      usage
+      usage >&2
       exit 1
       ;;
   esac
@@ -129,6 +154,7 @@ EMBERCLINE_CFG_FILE="$CONFIG_FILE" \
 EMBERCLINE_CFG_URL="$URL" \
 EMBERCLINE_HOOKS_FILE="$HOOKS_FILE" \
 EMBERCLINE_HOOK_SCRIPT="$INSTALL_DIR/embercline-hook.mjs" \
+EMBERCLINE_NO_HOOK="$NO_HOOK" \
 node -e '
 const fs = require("node:fs");
 const path = require("node:path");
@@ -137,6 +163,7 @@ const configFile = process.env.EMBERCLINE_CFG_FILE;
 const url = process.env.EMBERCLINE_CFG_URL;
 const hooksFile = process.env.EMBERCLINE_HOOKS_FILE;
 const hookScript = process.env.EMBERCLINE_HOOK_SCRIPT;
+const noHook = process.env.EMBERCLINE_NO_HOOK === "1";
 
 // Validate URL strictly before writing config
 const parsedUrl = new URL(url);
@@ -169,31 +196,37 @@ function writeJsonAtomic(filePath, data) {
 
 writeJsonAtomic(configFile, { url: normalizedUrl });
 
-let hooks = {};
-if (fs.existsSync(hooksFile)) {
-  const raw = fs.readFileSync(hooksFile, "utf8");
-  if (raw.trim().length > 0) {
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error(`Existing hooks file is not a JSON object: ${hooksFile}`);
+if (!noHook) {
+  let hooks = {};
+  if (fs.existsSync(hooksFile)) {
+    const raw = fs.readFileSync(hooksFile, "utf8");
+    if (raw.trim().length > 0) {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error(`Existing hooks file is not a JSON object: ${hooksFile}`);
+      }
+      hooks = parsed;
     }
-    hooks = parsed;
   }
+
+  hooks.embercline = {
+    Stop: [
+      {
+        type: "command",
+        command: `node "${hookScript}" --hook`,
+        timeout: 5,
+      },
+    ],
+  };
+
+  writeJsonAtomic(hooksFile, hooks);
 }
-
-hooks.embercline = {
-  Stop: [
-    {
-      type: "command",
-      command: `node "${hookScript}" --hook`,
-      timeout: 5,
-    },
-  ],
-};
-
-writeJsonAtomic(hooksFile, hooks);
 '
 
 echo "embercline-install: installed to $INSTALL_DIR"
 echo "embercline-install: configured endpoint in $CONFIG_FILE"
-echo "embercline-install: registered Stop hook in $HOOKS_FILE"
+if [ "$NO_HOOK" -eq 1 ]; then
+  echo "embercline-install: skipped Stop hook registration (--no-hook)"
+else
+  echo "embercline-install: registered Stop hook in $HOOKS_FILE"
+fi
