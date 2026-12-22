@@ -39,7 +39,8 @@ const ALLOWED_OBSERVATION_KEYS: ReadonlySet<string> = new Set([
   "read_ratio_band",
   ...TOKEN_FIELDS,
 ]);
-const ALLOWED_JSON_QUERY_KEYS: ReadonlySet<string> = new Set([
+/** Names of the weather query, shared by the GET search params and the POST `query`. */
+const ALLOWED_QUERY_KEYS: ReadonlySet<string> = new Set([
   "resolution_minutes",
   "window_minutes",
   "model",
@@ -47,14 +48,7 @@ const ALLOWED_JSON_QUERY_KEYS: ReadonlySet<string> = new Set([
   "route",
   "gap_seconds",
 ]);
-const ALLOWED_SEARCH_PARAM_KEYS: ReadonlySet<string> = new Set([
-  "resolution",
-  "window",
-  "model",
-  "region",
-  "route",
-  "gap",
-]);
+const MAX_ECHOED_NAME_LENGTH = 40;
 const READ_RATIO_BAND_SET: ReadonlySet<string> = new Set(READ_RATIO_BANDS);
 const COARSE_REGION_SET: ReadonlySet<string> = new Set(COARSE_REGIONS);
 const SELF_REGION = "self";
@@ -199,6 +193,18 @@ function assertKnownKeys(
     throw new ValidationError(
       `${subject} contains an unknown field; allowed fields: ${[...allowed].join(", ")}`,
     );
+  }
+}
+
+/** Names the first unknown key, cut to a bounded length of printable ASCII, and the allowed ones. */
+function assertKnownQueryKeys(keys: Iterable<string>): void {
+  for (const key of keys) {
+    if (!ALLOWED_QUERY_KEYS.has(key)) {
+      const name = key.slice(0, MAX_ECHOED_NAME_LENGTH).replace(/[^ -~]/g, "?");
+      throw new ValidationError(
+        `unknown query field "${name}"; allowed fields: ${[...ALLOWED_QUERY_KEYS].join(", ")}`,
+      );
+    }
   }
 }
 
@@ -503,7 +509,7 @@ export function validateWeatherQueryFromJson(
     };
   }
   const obj = assertPlainObject(raw, "query");
-  assertKnownKeys(obj, ALLOWED_JSON_QUERY_KEYS, "query");
+  assertKnownQueryKeys(Object.keys(obj));
   const resolutionMinutes =
     obj.resolution_minutes === undefined
       ? DEFAULT_RESOLUTION_MINUTES
@@ -547,27 +553,23 @@ export function validateWeatherQueryFromSearchParams(
   params: URLSearchParams,
   callerRegion: CoarseRegion,
 ): WeatherQuery {
-  for (const key of params.keys()) {
-    if (!ALLOWED_SEARCH_PARAM_KEYS.has(key)) {
-      throw new ValidationError(`unknown query parameter: ${key}`);
-    }
-  }
-  const resolutionRaw = params.get("resolution");
-  const windowRaw = params.get("window");
+  assertKnownQueryKeys(params.keys());
+  const resolutionRaw = params.get("resolution_minutes");
+  const windowRaw = params.get("window_minutes");
   const modelRaw = params.get("model");
   const regionRaw = params.get("region");
   const routeRaw = params.get("route");
-  const gapRaw = params.get("gap");
+  const gapRaw = params.get("gap_seconds");
 
   const query: WeatherQuery = {
     resolution_minutes:
       resolutionRaw === null
         ? DEFAULT_RESOLUTION_MINUTES
-        : parseStrictIntParam(resolutionRaw, "resolution", 1, 10),
+        : parseStrictIntParam(resolutionRaw, "resolution_minutes", 1, 10),
     window_minutes:
       windowRaw === null
         ? DEFAULT_WINDOW_MINUTES
-        : parseStrictIntParam(windowRaw, "window", 5, 60),
+        : parseStrictIntParam(windowRaw, "window_minutes", 5, 60),
   };
 
   if (modelRaw !== null) {
@@ -580,7 +582,7 @@ export function validateWeatherQueryFromSearchParams(
     query.route = validateRoute(routeRaw);
   }
   if (gapRaw !== null) {
-    query.gap_seconds = parseStrictIntParam(gapRaw, "gap", 0, 3600);
+    query.gap_seconds = parseStrictIntParam(gapRaw, "gap_seconds", 0, 3600);
   }
   return query;
 }

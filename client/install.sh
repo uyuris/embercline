@@ -29,7 +29,7 @@ Check the data before sending any:
 Options:
   --url <url>   Server base URL (or set EMBERCLINE_URL)
   --no-hook     Install scripts, config.json, and state.json only; do not modify hooks.json or send automatically
-  --uninstall   Remove installed scripts, config, state, and hooks.embercline (does not require --url)
+  --uninstall   Remove installed scripts, config, state, last --record result, and hooks.embercline (does not require --url)
   -h, --help    Show this help and exit 0
 
 Paths:
@@ -37,10 +37,11 @@ Paths:
   2. ~/.config/embercline/config.json                                       (EMBERCLINE_CONFIG_FILE)
   3. ~/.gemini/config/hooks.json                                            (AGY_HOOKS_FILE, skipped with --no-hook)
   4. ~/.local/state/embercline/state.json                                   (EMBERCLINE_STATE_FILE, kept if valid)
+  5. ~/.local/state/embercline/record-status.json                           (same directory as state.json, written by --record, kept if valid)
 
 Uninstall:
   sh ~/.local/share/embercline/install.sh --uninstall
-  (or remove the 4 paths and hooks.embercline in hooks.json manually)
+  (or remove the 5 paths and hooks.embercline in hooks.json manually)
 
 Environment overrides:
   EMBERCLINE_URL, EMBERCLINE_INSTALL_DIR, EMBERCLINE_CONFIG_FILE,
@@ -170,29 +171,51 @@ if (!Object.prototype.hasOwnProperty.call(parsed, "embercline")) {
 }
 delete parsed.embercline;
 const tmpPath = `${hooksFile}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`;
-fs.writeFileSync(tmpPath, `${JSON.stringify(parsed, null, 2)}\n`, {
-  encoding: "utf8",
-  mode: 0o600,
-});
-fs.renameSync(tmpPath, hooksFile);
+try {
+  fs.writeFileSync(tmpPath, `${JSON.stringify(parsed, null, 2)}\n`, {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+  fs.renameSync(tmpPath, hooksFile);
+} catch (err) {
+  try {
+    fs.rmSync(tmpPath, { force: true });
+  } catch {
+    // ignore cleanup error
+  }
+  throw err;
+}
 '
   fi
 
-  rm -f "$INSTALL_DIR/filter.mjs" "$INSTALL_DIR/embercline-hook.mjs"
+  # Interrupted runs leave temporary files named <file>.<PID>.<16 hex digits>.tmp.
+  # Left unquoted below so that only this part is a pattern; the paths stay literal.
+  HEX4='[0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
+  TMP_SUFFIX="[0-9]*.$HEX4$HEX4$HEX4$HEX4.tmp"
 
-  rm -f "$CONFIG_FILE"
+  rm -f "$INSTALL_DIR/filter.mjs" "$INSTALL_DIR/filter.mjs."$TMP_SUFFIX \
+    "$INSTALL_DIR/embercline-hook.mjs" "$INSTALL_DIR/embercline-hook.mjs."$TMP_SUFFIX
+
+  rm -f "$CONFIG_FILE" "$CONFIG_FILE."$TMP_SUFFIX
   rmdir "$(dirname -- "$CONFIG_FILE")" 2>/dev/null || true
 
-  rm -f "$STATE_FILE" "${STATE_FILE}.lock"
-  rmdir "$(dirname -- "$STATE_FILE")" 2>/dev/null || true
+  STATE_DIR="$(dirname -- "$STATE_FILE")"
+  STATE_TMP="${STATE_DIR%/}/.${STATE_FILE##*/}"
+  RECORD_STATUS_FILE="${STATE_DIR%/}/record-status.json"
+  rm -f "$STATE_FILE" "$STATE_TMP."$TMP_SUFFIX \
+    "${STATE_FILE}.lock" "$STATE_TMP.lock."$TMP_SUFFIX
+  rm -f "$RECORD_STATUS_FILE" "${STATE_DIR%/}/.record-status.json."$TMP_SUFFIX
+  rmdir "$STATE_DIR" 2>/dev/null || true
 
   # Removed last so that a failure above leaves the local uninstaller in place.
-  rm -f "$INSTALL_DIR/install.sh"
+  rm -f "$INSTALL_DIR/install.sh" "$INSTALL_DIR/install.sh."$TMP_SUFFIX \
+    "$INSTALL_DIR/install.sh."$TMP_SUFFIX.marked
   rmdir "$INSTALL_DIR" 2>/dev/null || true
 
   echo "embercline-install: removed client scripts from $INSTALL_DIR"
   echo "embercline-install: removed config $CONFIG_FILE"
   echo "embercline-install: removed state $STATE_FILE"
+  echo "embercline-install: removed last --record result $RECORD_STATUS_FILE (if present)"
   echo "embercline-install: removed hooks.embercline from $HOOKS_FILE (if present)"
   exit 0
 fi
@@ -231,7 +254,7 @@ if [ -n "${EMBERCLINE_RAW_BASE:-}" ]; then
 fi
 
 if ! command -v node >/dev/null 2>&1; then
-  echo "embercline-install: node (>= 24) is required but not found in PATH" >&2
+  echo "embercline-install: node (>= 22) is required but not found in PATH" >&2
   exit 1
 fi
 
@@ -255,8 +278,8 @@ EMBERCLINE_CHK_HOOKS_FILE="$HOOKS_FILE" \
 EMBERCLINE_NO_HOOK="$NO_HOOK" \
 node -e '
 const major = Number(process.versions.node.split(".")[0]);
-if (major < 24) {
-  process.stderr.write(`embercline-install: Node.js >= 24 is required (found v${process.versions.node})\n`);
+if (major < 22) {
+  process.stderr.write(`embercline-install: Node.js >= 22 is required (found v${process.versions.node})\n`);
   process.exit(1);
 }
 const controlRe = /[\x00-\x1f\x7f]/;
@@ -464,7 +487,7 @@ else
   install_file_atomic curl "$INSTALLER_URL" "$INSTALL_DIR/install.sh" 755
 fi
 
-STATE_RESULT="$(EMBERCLINE_CFG_FILE="$CONFIG_FILE" \
+PREPARED="$(EMBERCLINE_CFG_FILE="$CONFIG_FILE" \
 EMBERCLINE_CFG_URL="$URL" \
 EMBERCLINE_CFG_STATE_FILE="$STATE_FILE" \
 EMBERCLINE_HOOKS_FILE="$HOOKS_FILE" \
@@ -566,27 +589,41 @@ function registerHook() {
 
 async function main() {
   writeJsonAtomic(configFile, { url: normalizedUrl });
-  const { prepareStateFile } = await import(pathToFileURL(hookScript).href);
+  const { prepareStateFile, removeInvalidRecordStatus } = await import(
+    pathToFileURL(hookScript).href
+  );
   let stateResult;
+  let removedRecordStatus;
   try {
+    removedRecordStatus = removeInvalidRecordStatus(stateFile);
     stateResult = prepareStateFile(stateFile);
   } catch (err) {
-    process.stderr.write(`embercline-install: could not prepare the state file: ${err.message}\n`);
+    process.stderr.write(`embercline-install: could not prepare the state directory: ${err.message}\n`);
     process.stderr.write("embercline-install: hooks.json was not changed; run the install again\n");
     process.exit(1);
   }
   if (!noHook) {
     registerHook();
   }
-  process.stdout.write(stateResult);
+  process.stdout.write(`${stateResult}\n${removedRecordStatus ?? ""}\n`);
 }
 main();
 ')"
+
+{
+  IFS= read -r STATE_RESULT
+  IFS= read -r REMOVED_RECORD_STATUS || true
+} <<EOF
+$PREPARED
+EOF
 
 echo "embercline-install: installed to $INSTALL_DIR"
 echo "embercline-install: configured endpoint in $CONFIG_FILE"
 if [ "$STATE_RESULT" = "recreated" ]; then
   printf '%s\n' "embercline-install: recreated state file $STATE_FILE because its contents were not valid; responses from before this install are not sent"
+fi
+if [ -n "$REMOVED_RECORD_STATUS" ]; then
+  printf '%s\n' "embercline-install: removed $REMOVED_RECORD_STATUS because its contents were not valid"
 fi
 if [ "$NO_HOOK" -eq 1 ]; then
   echo "embercline-install: skipped Stop hook registration (--no-hook)"

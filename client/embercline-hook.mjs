@@ -44,6 +44,7 @@ const LOCK_BACKOFF_INITIAL_MS = 50;
 const LOCK_BACKOFF_MAX_MS = 400;
 export const LOCK_STALE_TTL_MS = 60_000;
 export const MAX_STDIN_BYTES = 65_536;
+const RECORD_STATUS_BASENAME = "record-status.json";
 const WEATHER_QUERY_KEYS = [
   "resolution",
   "window",
@@ -68,6 +69,8 @@ const HELP_TEXT = [
   "  --record         Sends one observation via POST /api/v1/observations and",
   "                   prints response JSON to stdout (or exits 0 immediately",
   "                   after spawning a detached child when --detach is set).",
+  "                   Saves the send result, without the observation, to",
+  "                   record-status.json (not with --test-send); see --status.",
   "  --read-only      Fetches WeatherSnapshot JSON via GET /api/v1/weather only.",
   "                   Does not read transcripts or read/write state.json.",
   "  --dry-run        Without a path: prints the observation batches the default mode",
@@ -77,8 +80,10 @@ const HELP_TEXT = [
   "                   transcript is accepted, and the reason if not, as JSON. No",
   "                   network requests; does not modify state.json.",
   "  --status         Prints endpoint, Stop hook registration, last send result,",
-  "                   and counts for recent transcripts as JSON. No network",
-  "                   requests; does not write files.",
+  "                   last --record result, and counts for recent transcripts as",
+  "                   JSON. No network requests; does not write files.",
+  "                   last_record: result of the last --record, including --detach;",
+  "                   null if there is none. ok_epoch is the last success.",
   "                   sent_steps: steps of the last 60m up to the saved cursor, except",
   "                   excluded ones (settings_hash_changed cannot be told apart later",
   "                   and is included).",
@@ -114,10 +119,11 @@ const HELP_TEXT = [
   "  2. ~/.config/embercline/config.json                                       (EMBERCLINE_CONFIG_FILE)",
   "  3. ~/.gemini/config/hooks.json                                            (AGY_HOOKS_FILE, skipped with --no-hook)",
   "  4. ~/.local/state/embercline/state.json                                   (EMBERCLINE_STATE_FILE, kept if valid)",
+  "  5. ~/.local/state/embercline/record-status.json                           (same directory as state.json, written by --record, kept if valid)",
   "",
   "Uninstall:",
   "  sh ~/.local/share/embercline/install.sh --uninstall",
-  "  (or remove the 4 paths and hooks.embercline in hooks.json manually)",
+  "  (or remove the 5 paths and hooks.embercline in hooks.json manually)",
   "",
   "Environment variables:",
   "  EMBERCLINE_URL, EMBERCLINE_INSTALL_DIR, EMBERCLINE_CONFIG_FILE,",
@@ -153,6 +159,20 @@ function getStateFilePath() {
     return fromEnv;
   }
   return path.join(os.homedir(), ".local", "state", "embercline", "state.json");
+}
+
+/**
+ * The file with the last `--record` result, in the same directory as the state file.
+ * @param {string} statePath
+ * @returns {string}
+ */
+function recordStatusPathFor(statePath) {
+  if (path.basename(statePath).toLowerCase() === RECORD_STATUS_BASENAME) {
+    throw new Error(
+      `EMBERCLINE_STATE_FILE must not be named ${RECORD_STATUS_BASENAME}: ${statePath}`,
+    );
+  }
+  return path.join(path.dirname(statePath), RECORD_STATUS_BASENAME);
 }
 
 /**
@@ -444,20 +464,11 @@ function isNonNegativeInt(value) {
 }
 
 /**
- * @param {unknown} raw
- * @param {string} statePath
+ * Picks the 5 fields of a send result, or returns null if one is missing or malformed.
+ * @param {object} raw
  * @returns {LastSend | null}
  */
-function validateLastSend(raw, statePath) {
-  if (raw === null) {
-    return null;
-  }
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw stateFileError(
-      statePath,
-      'must contain "last_send" (an object or null)',
-    );
-  }
+function parseSendResult(raw) {
   const { attempted_epoch, ok_epoch, result, http_status, sent_count } =
     /** @type {Record<string, unknown>} */ (raw);
   if (
@@ -473,9 +484,31 @@ function validateLastSend(raw, statePath) {
     (result === "ok" && ok_epoch === null) ||
     !isNonNegativeInt(sent_count)
   ) {
-    throw stateFileError(statePath, 'has a malformed "last_send"');
+    return null;
   }
   return { attempted_epoch, ok_epoch, result, http_status, sent_count };
+}
+
+/**
+ * @param {unknown} raw
+ * @param {string} statePath
+ * @returns {LastSend | null}
+ */
+function validateLastSend(raw, statePath) {
+  if (raw === null) {
+    return null;
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw stateFileError(
+      statePath,
+      'must contain "last_send" (an object or null)',
+    );
+  }
+  const lastSend = parseSendResult(raw);
+  if (lastSend === null) {
+    throw stateFileError(statePath, 'has a malformed "last_send"');
+  }
+  return lastSend;
 }
 
 /**
@@ -608,23 +641,23 @@ function pruneConversations(state, nowEpoch) {
 }
 
 /**
- * Atomically persists the state file via temp file + rename.
- * @param {string} statePath
- * @param {State} state
+ * Atomically persists a JSON file via temp file + rename.
+ * @param {string} filePath
+ * @param {State | RecordStatus} value
  */
-function writeStateFileAtomic(statePath, state) {
-  const dir = path.dirname(statePath);
+function writeJsonFileAtomic(filePath, value) {
+  const dir = path.dirname(filePath);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const tmpPath = path.join(
     dir,
-    `.${path.basename(statePath)}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`,
+    `.${path.basename(filePath)}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`,
   );
   try {
-    writeFileSync(tmpPath, `${JSON.stringify(state, null, 2)}\n`, {
+    writeFileSync(tmpPath, `${JSON.stringify(value, null, 2)}\n`, {
       encoding: "utf8",
       mode: 0o600,
     });
-    renameSync(tmpPath, statePath);
+    renameSync(tmpPath, filePath);
   } catch (err) {
     try {
       rmSync(tmpPath, { force: true });
@@ -659,7 +692,7 @@ export function prepareStateFile(statePath) {
         result = "recreated";
       }
     }
-    writeStateFileAtomic(
+    writeJsonFileAtomic(
       statePath,
       createEmptyState(Math.floor(Date.now() / 1000)),
     );
@@ -667,6 +700,14 @@ export function prepareStateFile(statePath) {
   } finally {
     releaseStateLock(lockPath, lockIdentity);
   }
+}
+
+/**
+ * @param {number | null} httpStatus
+ * @returns {boolean}
+ */
+function isAcceptedStatus(httpStatus) {
+  return httpStatus !== null && httpStatus >= 200 && httpStatus < 300;
 }
 
 /**
@@ -684,7 +725,7 @@ function createSendRecorder() {
      * @returns {LastSend}
      */
     record(attemptedEpoch, httpStatus, observationCount) {
-      const ok = httpStatus !== null && httpStatus >= 200 && httpStatus < 300;
+      const ok = isAcceptedStatus(httpStatus);
       lastSend = {
         attempted_epoch: attemptedEpoch,
         ok_epoch: ok ? attemptedEpoch : (lastSend?.ok_epoch ?? null),
@@ -718,6 +759,126 @@ function mergeLastSend(existing, candidate) {
       : existing;
   const okEpoch = Math.max(existing.ok_epoch ?? -1, candidate.ok_epoch ?? -1);
   return { ...latest, ok_epoch: okEpoch === -1 ? null : okEpoch };
+}
+
+/** @typedef {{ version: 1, last_record: LastSend }} RecordStatus */
+
+/** The record status file was read, but its contents are not a valid record status. */
+class RecordStatusFileError extends Error {}
+
+/**
+ * @param {unknown} value
+ * @param {number} keyCount
+ * @returns {value is Record<string, unknown>}
+ */
+function isObjectWithKeyCount(value, keyCount) {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value) &&
+    Object.keys(value).length === keyCount
+  );
+}
+
+/**
+ * Validates version 1 record status strictly: no missing, extra, or contradictory fields.
+ * @param {unknown} raw
+ * @returns {LastSend | null} null if it is not valid
+ */
+function validateRecordStatus(raw) {
+  if (
+    !isObjectWithKeyCount(raw, 2) ||
+    raw.version !== 1 ||
+    !isObjectWithKeyCount(raw.last_record, 5)
+  ) {
+    return null;
+  }
+  const last = parseSendResult(raw.last_record);
+  if (
+    last === null ||
+    (last.result === "ok") !== isAcceptedStatus(last.http_status) ||
+    last.sent_count !== (last.result === "ok" ? 1 : 0)
+  ) {
+    return null;
+  }
+  return last;
+}
+
+/**
+ * Reads the last `--record` result, or null if there is none.
+ * @param {string} recordPath
+ * @returns {LastSend | null}
+ */
+function readRecordStatusFile(recordPath) {
+  let raw;
+  try {
+    raw = readFileSync(recordPath, "utf8");
+  } catch (err) {
+    const code =
+      err && typeof err === "object" && "code" in err ? err.code : undefined;
+    if (code === "ENOENT") {
+      return null;
+    }
+    throw new Error(
+      `Cannot read record status file ${recordPath}: ${String(code ?? err)}`,
+    );
+  }
+  let lastRecord;
+  try {
+    lastRecord = validateRecordStatus(JSON.parse(raw));
+  } catch {
+    lastRecord = null;
+  }
+  if (lastRecord === null) {
+    throw new RecordStatusFileError(
+      `Record status file ${recordPath} is not valid; delete it or re-run install.sh to remove it`,
+    );
+  }
+  return lastRecord;
+}
+
+/**
+ * Merges the result of one `--record` POST into the record status file (see `mergeLastSend`),
+ * replacing an invalid file. Takes no lock: of two writes that overlap between reading and
+ * renaming, one can be lost.
+ * @param {string} recordPath
+ * @param {number} attemptedEpoch
+ * @param {number | null} httpStatus null when no response was received
+ */
+function saveRecordResult(recordPath, attemptedEpoch, httpStatus) {
+  let existing = null;
+  try {
+    existing = readRecordStatusFile(recordPath);
+  } catch (err) {
+    if (!(err instanceof RecordStatusFileError)) {
+      throw err;
+    }
+  }
+  const result = createSendRecorder().record(attemptedEpoch, httpStatus, 1);
+  writeJsonFileAtomic(recordPath, {
+    version: 1,
+    last_record: mergeLastSend(existing, result),
+  });
+}
+
+/**
+ * Removes an invalid record status file at install time and leaves a valid one untouched.
+ * Throws when the file cannot be read.
+ * @param {string} statePath
+ * @returns {string | null} the path of the removed file
+ */
+export function removeInvalidRecordStatus(statePath) {
+  const recordPath = recordStatusPathFor(statePath);
+  try {
+    readRecordStatusFile(recordPath);
+    return null;
+  } catch (err) {
+    if (!(err instanceof RecordStatusFileError)) {
+      throw err;
+    }
+    rmSync(recordPath, { force: true });
+    return recordPath;
+  }
 }
 
 /**
@@ -784,7 +945,7 @@ async function withSendSession(statePath, action) {
         }
         assertLockOwned();
         pruneConversations(state, Math.floor(Date.now() / 1000));
-        writeStateFileAtomic(statePath, state);
+        writeJsonFileAtomic(statePath, state);
         changed = false;
       },
     });
@@ -1086,13 +1247,13 @@ export async function fetchWeatherSnapshot(endpointUrl, validatedQuery) {
   const weatherUrl = new URL(`${endpointUrl}/api/v1/weather`);
   if (validatedQuery.resolution_minutes !== undefined) {
     weatherUrl.searchParams.set(
-      "resolution",
+      "resolution_minutes",
       String(validatedQuery.resolution_minutes),
     );
   }
   if (validatedQuery.window_minutes !== undefined) {
     weatherUrl.searchParams.set(
-      "window",
+      "window_minutes",
       String(validatedQuery.window_minutes),
     );
   }
@@ -1106,7 +1267,10 @@ export async function fetchWeatherSnapshot(endpointUrl, validatedQuery) {
     weatherUrl.searchParams.set("route", validatedQuery.route);
   }
   if (validatedQuery.gap_seconds !== undefined) {
-    weatherUrl.searchParams.set("gap", String(validatedQuery.gap_seconds));
+    weatherUrl.searchParams.set(
+      "gap_seconds",
+      String(validatedQuery.gap_seconds),
+    );
   }
   const response = await fetch(weatherUrl, {
     method: "GET",
@@ -1374,11 +1538,13 @@ function summarizeRecentTranscripts(state, nowMs) {
  * Prints local delivery status as JSON without network access, locks, or writes.
  */
 function runStatus() {
-  const state = readStateFile(getStateFilePath());
+  const statePath = getStateFilePath();
+  const state = readStateFile(statePath);
   const output = {
     endpoint_url: findEndpointUrl(null),
     stop_hook_registered: readStopHookRegistered(),
     last_send: state.last_send,
+    last_record: readRecordStatusFile(recordStatusPathFor(statePath)),
     recent: summarizeRecentTranscripts(state, Date.now()),
   };
   process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
@@ -1774,29 +1940,39 @@ function runRecordDetach(observation, endpointUrl) {
 /**
  * Synchronously POSTs one observation via `--record` and returns the response JSON.
  * With `testSend`, the server interprets the observation without recording it.
+ * `onResult` gets the HTTP status, or null when no response was received, before the body is read.
  * @param {string} endpointUrl
  * @param {ReturnType<typeof buildRecordObservation>} observation
  * @param {boolean} testSend
+ * @param {(httpStatus: number | null) => void} onResult
  * @returns {Promise<Record<string, unknown>>}
  */
 export async function postRecordObservation(
   endpointUrl,
   observation,
   testSend,
+  onResult,
 ) {
   const postUrl = `${endpointUrl}/api/v1/observations`;
-  const response = await fetch(postUrl, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      accept: "application/json",
-    },
-    body: JSON.stringify(
-      testSend ? { observation, dry_run: true } : { observation },
-    ),
-    redirect: "error",
-    signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
-  });
+  let response;
+  try {
+    response = await fetch(postUrl, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json",
+      },
+      body: JSON.stringify(
+        testSend ? { observation, dry_run: true } : { observation },
+      ),
+      redirect: "error",
+      signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+    });
+  } catch (err) {
+    onResult(null);
+    throw err;
+  }
+  onResult(response.status);
   if (!response.ok) {
     throw new Error(await describeFailedPost(postUrl, response));
   }
@@ -2038,14 +2214,30 @@ export async function runMain(argv = process.argv.slice(2)) {
   if (args.mode === "record") {
     const observation = buildRecordObservation(args);
     const endpointUrl = resolveEndpointUrl(args.url);
+    const recordPath = recordStatusPathFor(getStateFilePath());
     if (args.detachFlag) {
       runRecordDetach(observation, endpointUrl);
       return;
     }
+    const attemptedEpoch = Math.floor(Date.now() / 1000);
     const data = await postRecordObservation(
       endpointUrl,
       observation,
       args.testSendFlag,
+      (httpStatus) => {
+        if (args.testSendFlag) {
+          return;
+        }
+        try {
+          saveRecordResult(recordPath, attemptedEpoch, httpStatus);
+        } catch (err) {
+          // The POST is already done, so its own result decides the exit code
+          const msg = err instanceof Error ? err.message : String(err);
+          process.stderr.write(
+            `embercline-hook: warning: could not save the send result to ${recordPath}: ${msg}\n`,
+          );
+        }
+      },
     );
     process.stdout.write(`${JSON.stringify(data, null, 2)}\n`);
     return;

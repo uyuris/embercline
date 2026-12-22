@@ -24,14 +24,14 @@ Web view: [https://embercline.uyuris.dev](https://embercline.uyuris.dev)
 
 ### Requirements & Setup (`install.sh`)
 
-- **Supported environment**: POSIX environments (macOS, Linux, etc.) with Node.js 24+. `client/install.sh` does not support native Windows.
+- **Supported environment**: POSIX environments (macOS, Linux, etc.) with Node.js 22+. `client/install.sh` does not support native Windows.
 - **URL transport**: Endpoints require `https://` (`http://` is accepted only for loopback hosts: `127.0.0.1`, `localhost`, `[::1]`).
 - You can either clone a tagged release to inspect the code before installing, or run the hosted install script directly.
 
 **Clone a release tag and inspect first:**
 
 ```sh
-git clone --branch v0.1.2 --depth 1 https://github.com/uyuris/embercline.git
+git clone --branch v0.1.3 --depth 1 https://github.com/uyuris/embercline.git
 cd embercline
 sh client/install.sh --url "https://embercline.uyuris.dev"
 ```
@@ -76,12 +76,13 @@ node ~/.local/share/embercline/embercline-hook.mjs --dry-run
 sh ~/.local/share/embercline/install.sh --url "https://embercline.uyuris.dev"
 ```
 
-**Paths written by `install.sh` (4 paths):**
+**Files placed on your machine (5 paths):**
 
 1. `~/.local/share/embercline/{filter.mjs,embercline-hook.mjs,install.sh}` (`EMBERCLINE_INSTALL_DIR`) — CLI scripts and a copy of the installer used to uninstall
 2. `~/.config/embercline/config.json` (`EMBERCLINE_CONFIG_FILE`, mode `0600`) — server URL configuration
 3. `~/.gemini/config/hooks.json` (`AGY_HOOKS_FILE`) — by default, registers `hooks.embercline` as a `Stop` hook (`node '.../embercline-hook.mjs' --hook`) that sends unsent observations in batches in the background at the end of each `agy` turn. Pass `--no-hook` to install only the CLI scripts, `config.json`, and `state.json` without reading or modifying `hooks.json`.
 4. `~/.local/state/embercline/state.json` (`EMBERCLINE_STATE_FILE`, mode `0600`) — stores the installation time, per-conversation cursors, the local settings hash, and the result of the last send. Responses from before the installation time are not sent.
+5. `~/.local/state/embercline/record-status.json` (same directory as `state.json`, mode `0600`) — the result of the last `--record` send, written when you use `--record`. It does not contain the model name, elapsed time, token counts, or hit result.
 
 To use other locations, set the environment variables shown in parentheses to absolute paths. If a value does not start with `/`, the installer stops without changing any files.
 
@@ -89,7 +90,7 @@ When installation finishes, the installer prints the destination URL, the fields
 
 **Uninstall:**
 
-Run the installed copy with `--uninstall`. It makes no network requests, and removes the installed scripts, `config.json`, `state.json`, and only the `hooks.embercline` entry in `hooks.json`, keeping other hooks intact:
+Run the installed copy with `--uninstall`. It makes no network requests, and removes the installed scripts, `config.json`, `state.json`, `record-status.json`, and only the `hooks.embercline` entry in `hooks.json`, keeping other hooks intact:
 
 ```sh
 sh ~/.local/share/embercline/install.sh --uninstall
@@ -126,6 +127,7 @@ node ~/.local/share/embercline/embercline-hook.mjs --status
     "http_status": 200,
     "sent_count": 3
   },
+  "last_record": null,
   "recent": {
     "window_minutes": 60,
     "conversations": 1,
@@ -138,6 +140,7 @@ node ~/.local/share/embercline/embercline-hook.mjs --status
 ```
 
 - `last_send` — The last send attempt (`null` if none). `result` is `ok`, `http_error`, or `network_error`; `ok_epoch` is the time of the last successful send and is kept after a later failure; `sent_count` is the number of observations accepted in that run.
+- `last_record` — The last `--record` send, including `--detach` (`null` if none), with the same 5 fields as `last_send`. `--test-send` is not included.
 - `recent` — Counts over transcripts updated within the last 60 minutes. `sent_steps` is the number of steps up to the saved cursor that were not excluded, `pending_observations` is the number not yet sent, and `excluded_steps` counts excluded steps by reason. The first response of a conversation has no previous request to measure from, so it is counted as `first_turn` and not sent.
 
 **Where setup ends by use case:**
@@ -210,7 +213,7 @@ curl -fsS -X POST "https://embercline.uyuris.dev/api/v1/observations" \
 
 **To start recording**, send your measured values without `"dry_run": true`. The response has the same fields with `"recorded": true`.
 
-Include `"query": {}` (or query filters) at the top level to receive the current `snapshot` in the same response. With `dry_run`, the snapshot does not include the values you sent.
+Include `"query": {}` (or query filters) at the top level to receive the current `snapshot` in the same response. `query` accepts the same 6 fields as `GET /api/v1/weather`: `resolution_minutes`, `window_minutes`, `model`, `region`, `route`, and `gap_seconds`. With `dry_run`, the snapshot does not include the values you sent.
 
 **HTTP `400` response**
 
@@ -262,7 +265,7 @@ node ~/.local/share/embercline/embercline-hook.mjs --record \
 
 `--total-input-tokens` takes the total input token count of the response, and `--previous-total-input-tokens` takes that of the previous response in the same conversation. Both include cache reads and cache writes: `promptTokenCount` in the Gemini API, `prompt_tokens` or `input_tokens` in OpenAI-compatible APIs and Codex, and `input_tokens + cache_creation_input_tokens + cache_read_input_tokens` in the Anthropic API.
 
-`--test-send` cannot be combined with `--detach`, because a detached send does not print the response.
+`--test-send` cannot be combined with `--detach`, because a detached send does not print the response. To check the result of a detached send, run `--status` and read `last_record`.
 
 #### 3. Integration Notes for Custom Hooks
 
@@ -297,23 +300,23 @@ EMBERCLINE_URL="https://embercline.uyuris.dev" \
 `--read-only` does not read transcripts or read/write `state.json`. You can also query the HTTP endpoint directly:
 
 ```sh
-curl -fsSL "https://embercline.uyuris.dev/api/v1/weather?resolution=5&window=60&region=self"
+curl -fsSL "https://embercline.uyuris.dev/api/v1/weather?resolution_minutes=5&window_minutes=60&region=self"
 ```
 
 `region=self` (`--region self` in the CLI) selects the region of the connection that sends the request, determined in the same way as for recorded observations. The response shows the resolved name in `filters.region`. To read a specific region, pass `APAC`, `NAM`, `EUR`, or `OTHER`.
 
-#### 3. Filter by elapsed time (`gap` / `--gap`)
+#### 3. Filter by elapsed time (`gap_seconds` / `--gap`)
 
 Pass the number of seconds since the previous request (integer, `0..3600`) to aggregate only the elapsed-time bucket that contains it:
 
 ```sh
-curl -fsSL "https://embercline.uyuris.dev/api/v1/weather?model=gemini-4-neon&region=self&resolution=5&gap=420"
+curl -fsSL "https://embercline.uyuris.dev/api/v1/weather?model=gemini-4-neon&region=self&resolution_minutes=5&gap_seconds=420"
 node ~/.local/share/embercline/embercline-hook.mjs --read-only --model gemini-4-neon --region self --resolution 5 --gap 420
 ```
 
-With `resolution=5`, `gap=420` selects the `300..600` second bucket. Read `overall_hit_rate` together with `total_samples`: the rate is `1` even when it comes from a single hit. If the bucket has no observations, the response contains `total_samples: 0`, `overall_hit_rate: null`, and `series: []`.
+With `resolution_minutes=5`, `gap_seconds=420` selects the `300..600` second bucket. Read `overall_hit_rate` together with `total_samples`: the rate is `1` even when it comes from a single hit. If the bucket has no observations, the response contains `total_samples: 0`, `overall_hit_rate: null`, and `series: []`.
 
-In the `query` object of `POST /api/v1/observations`, the same filter is named `gap_seconds`. With `--record`, `--gap` is the elapsed time of the observation being sent.
+With `--record`, `--gap` is the elapsed time of the observation being sent.
 
 #### 4. Local inspection (`--dry-run`) and CLI options (`--help`)
 
@@ -463,7 +466,7 @@ Key fields and aggregation rules:
 
 - `GET /api/v1/health` — Returns `200 {"ok":true,"service":"embercline"}`.
 - `POST /api/v1/observations` — Requires `Content-Type: application/json` (16 KiB body limit; returns `415` for non-JSON `Content-Type` and `403` for cross-origin browser headers). Accepts `{ observation, query?, dry_run? }` or `{ observations: [1..64], query?, dry_run? }` and returns `{ accepted, recorded, accepted_count, normalized_model, normalized_models, region, interpreted }` (plus `snapshot` when `query` is provided). `dry_run: true` returns `recorded: false` without recording. Invalid requests return HTTP `400` with `{ error, message, errors: [{ index, field, reason }] }`; the per-client rate limit applies to both forms.
-- `GET /api/v1/weather` — Returns `WeatherSnapshot` (`?resolution=1..10&window=5..60&model=...&region=APAC|NAM|EUR|OTHER|self&route=...&gap=0..3600`, 20-second cache; returns HTTP `429` with `Retry-After` when per-client rate limits are reached).
+- `GET /api/v1/weather` — Returns `WeatherSnapshot` (`?resolution_minutes=1..10&window_minutes=5..60&model=...&region=APAC|NAM|EUR|OTHER|self&route=...&gap_seconds=0..3600`, 20-second cache; returns HTTP `429` with `Retry-After` when per-client rate limits are reached).
 - `OPTIONS /api/v1/{health,observations,weather}` — Returns `204` with read CORS headers (`Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET, HEAD, OPTIONS`).
 - **Self-hosting**: `wrangler.jsonc` contains no hardcoded Account ID, Zone ID, or custom domain routes, and sets `"workers_dev": false`. To deploy to your own Cloudflare account:
   - Custom domain: `CLOUDFLARE_ACCOUNT_ID=<account_id> pnpm exec wrangler deploy --domains <your-domain>`
@@ -506,14 +509,14 @@ This repository is a one-way public source mirror.
 
 ### 対応環境と導入手順（`install.sh`）
 
-- **対応環境**: macOS / Linux 等の POSIX 環境＋Node.js 24+。`client/install.sh` は Windows ネイティブ環境には対応していません。
+- **対応環境**: macOS / Linux 等の POSIX 環境＋Node.js 22+。`client/install.sh` は Windows ネイティブ環境には対応していません。
 - **接続先プロトコル**: 接続先 URL は `https://` を指定します（`http://` はループバックの `127.0.0.1`・`localhost`・`[::1]` のみ使用できます）。
 - リリースタグを手元に取得してコードを確認してから導入する方法と、配信スクリプトを直接実行する方法のどちらでも導入できます。
 
 **リリースタグを取得・確認してから導入:**
 
 ```sh
-git clone --branch v0.1.2 --depth 1 https://github.com/uyuris/embercline.git
+git clone --branch v0.1.3 --depth 1 https://github.com/uyuris/embercline.git
 cd embercline
 sh client/install.sh --url "https://embercline.uyuris.dev"
 ```
@@ -558,12 +561,13 @@ node ~/.local/share/embercline/embercline-hook.mjs --dry-run
 sh ~/.local/share/embercline/install.sh --url "https://embercline.uyuris.dev"
 ```
 
-**`install.sh` が書き込む 4 パス:**
+**手元に配置されるファイル（5 パス）:**
 
 1. `~/.local/share/embercline/{filter.mjs,embercline-hook.mjs,install.sh}`（`EMBERCLINE_INSTALL_DIR`）— CLI スクリプトと、アンインストールに使う導入スクリプトの複製
 2. `~/.config/embercline/config.json`（`EMBERCLINE_CONFIG_FILE`、権限 `0600`）— 接続先 URL 設定
 3. `~/.gemini/config/hooks.json`（`AGY_HOOKS_FILE`）— 既定では `agy` の毎ターン終了時にバックグラウンドで未送信観測をバッチ送信する `hooks.embercline` `Stop` フック（`node '.../embercline-hook.mjs' --hook`）を登録します。`--no-hook` を付けて実行した場合は `hooks.json` を読み書きせず、CLI スクリプト・`config.json`・`state.json` のみを配置します。
 4. `~/.local/state/embercline/state.json`（`EMBERCLINE_STATE_FILE`、権限 `0600`）— 導入時刻・会話別カーソル・ローカル設定ハッシュ・最後の送信結果を保存します。導入時刻より前の応答は送信されません。
+5. `~/.local/state/embercline/record-status.json`（`state.json` と同じディレクトリ、権限 `0600`）— 最後に実行した `--record` の送信結果です。`--record` を使ったときに書き込まれます。モデル名・経過秒・トークン数・ヒット判定は含みません。
 
 書き込み先を変えるときは、かっこ内の環境変数に絶対パスを指定します。`/` で始まらない値を指定すると、`install.sh` は何も書き換えずに終了します。
 
@@ -571,7 +575,7 @@ sh ~/.local/share/embercline/install.sh --url "https://embercline.uyuris.dev"
 
 **アンインストール:**
 
-配置済みの複製を `--uninstall` 付きで実行します。通信は行わず、配置したスクリプト・`config.json`・`state.json` と、`hooks.json` 内の `hooks.embercline` キーのみを削除します（他のフック設定は保持されます）。
+配置済みの複製を `--uninstall` 付きで実行します。通信は行わず、配置したスクリプト・`config.json`・`state.json`・`record-status.json` と、`hooks.json` 内の `hooks.embercline` キーのみを削除します（他のフック設定は保持されます）。
 
 ```sh
 sh ~/.local/share/embercline/install.sh --uninstall
@@ -608,6 +612,7 @@ node ~/.local/share/embercline/embercline-hook.mjs --status
     "http_status": 200,
     "sent_count": 3
   },
+  "last_record": null,
   "recent": {
     "window_minutes": 60,
     "conversations": 1,
@@ -620,6 +625,7 @@ node ~/.local/share/embercline/embercline-hook.mjs --status
 ```
 
 - `last_send` — 最後に試行した送信の結果です（試行が無ければ `null`）。`result` は `ok`・`http_error`・`network_error` のいずれか、`ok_epoch` は最後に成功した時刻で、その後に失敗しても保持されます。`sent_count` は、その実行で受理された観測の件数です。
+- `last_record` — 最後に実行した `--record`（`--detach` を含む）の送信結果です（無ければ `null`）。項目は `last_send` と同じ 5 つです。`--test-send` は含みません。
 - `recent` — 直近 60 分以内に更新されたトランスクリプトの集計です。`sent_steps` は保存済みカーソルまでのステップのうち除外されなかった件数、`pending_observations` は未送信の件数、`excluded_steps` は除外したステップの理由別の件数です。会話の最初の応答は、経過時間の起点となる前回のリクエストが無いため、`first_turn` として集計され、送信されません。
 
 **用途別の完了地点:**
@@ -692,7 +698,7 @@ curl -fsS -X POST "https://embercline.uyuris.dev/api/v1/observations" \
 
 **記録を開始するには**、`"dry_run": true` を外して実測値を送信します。応答の項目は同じで、`"recorded": true` になります。
 
-トップレベルに `"query": {}`（またはフィルタ条件）を添えると、同じ応答に現在の `snapshot` を含めて返します。`dry_run` のとき、`snapshot` に送信した値は含まれません。
+トップレベルに `"query": {}`（またはフィルタ条件）を添えると、同じ応答に現在の `snapshot` を含めて返します。`query` には `GET /api/v1/weather` と同じ 6 項目（`resolution_minutes`・`window_minutes`・`model`・`region`・`route`・`gap_seconds`）を指定できます。`dry_run` のとき、`snapshot` に送信した値は含まれません。
 
 **HTTP `400` の応答**
 
@@ -744,7 +750,7 @@ node ~/.local/share/embercline/embercline-hook.mjs --record \
 
 `--total-input-tokens` にはその応答の総入力トークン数、`--previous-total-input-tokens` には同じ会話の直前の応答の総入力トークン数を指定します。どちらもキャッシュの読取分と書込分を含みます。Gemini API では `promptTokenCount`、OpenAI 互換 API と Codex では `prompt_tokens` または `input_tokens`、Anthropic API では `input_tokens + cache_creation_input_tokens + cache_read_input_tokens` が当たります。
 
-`--detach` は応答を出力しないため、`--test-send` と同時に指定するとエラーになります。
+`--detach` は応答を出力しないため、`--test-send` と同時に指定するとエラーになります。`--detach` で送った結果は、`--status` の `last_record` で確認できます。
 
 #### 3. 独自フック実装時のポイント
 
@@ -779,23 +785,23 @@ EMBERCLINE_URL="https://embercline.uyuris.dev" \
 `--read-only` はトランスクリプトや `state.json` を読み書きせず `GET` のみ実行します。HTTP API を直接呼ぶ場合:
 
 ```sh
-curl -fsSL "https://embercline.uyuris.dev/api/v1/weather?resolution=5&window=60&region=self"
+curl -fsSL "https://embercline.uyuris.dev/api/v1/weather?resolution_minutes=5&window_minutes=60&region=self"
 ```
 
 `region=self`（CLI では `--region self`）は、リクエストの接続元の地域を選びます。地域は観測を記録するときと同じ方法で判定し、応答の `filters.region` に判定後の地域名を返します。特定の地域を読むときは `APAC`・`NAM`・`EUR`・`OTHER` を指定します。
 
-#### 3. 経過時間での絞り込み（`gap` / `--gap`）
+#### 3. 経過時間での絞り込み（`gap_seconds` / `--gap`）
 
 前回リクエストからの経過秒（`0..3600` の整数）を指定すると、その秒数を含む区間だけを集計します。
 
 ```sh
-curl -fsSL "https://embercline.uyuris.dev/api/v1/weather?model=gemini-4-neon&region=self&resolution=5&gap=420"
+curl -fsSL "https://embercline.uyuris.dev/api/v1/weather?model=gemini-4-neon&region=self&resolution_minutes=5&gap_seconds=420"
 node ~/.local/share/embercline/embercline-hook.mjs --read-only --model gemini-4-neon --region self --resolution 5 --gap 420
 ```
 
-`resolution=5` で `gap=420` を指定すると、`300..600` 秒の区間が対象になります。`overall_hit_rate` は `total_samples` と合わせて読んでください。ヒットが 1 件だけでも `1` になります。区間に観測が無いときは、`total_samples: 0`・`overall_hit_rate: null`・`series: []` を返します。
+`resolution_minutes=5` で `gap_seconds=420` を指定すると、`300..600` 秒の区間が対象になります。`overall_hit_rate` は `total_samples` と合わせて読んでください。ヒットが 1 件だけでも `1` になります。区間に観測が無いときは、`total_samples: 0`・`overall_hit_rate: null`・`series: []` を返します。
 
-`POST /api/v1/observations` の `query` では、同じ条件を `gap_seconds` で指定します。`--record` と組み合わせた `--gap` は、送信する観測の経過秒です。
+`--record` と組み合わせた `--gap` は、送信する観測の経過秒です。
 
 #### 4. 送信前のローカル抽出確認（`--dry-run`）とオプション確認（`--help`）
 
@@ -945,7 +951,7 @@ node ~/.local/share/embercline/embercline-hook.mjs --help
 
 - `GET /api/v1/health` — `200 {"ok":true,"service":"embercline"}` を返します。
 - `POST /api/v1/observations` — `Content-Type: application/json` を必須とし（ボディ上限 16 KiB、非 JSON は `415`、クロスオリジンブラウザヘッダ付きは `403`）、`{ observation, query?, dry_run? }` または `{ observations: [1..64], query?, dry_run? }` を受け取り、`{ accepted, recorded, accepted_count, normalized_model, normalized_models, region, interpreted }`（`query` 指定時は `snapshot` を同梱）を返します。`dry_run: true` のときは記録せずに `recorded: false` を返します。不正なリクエストには HTTP `400` と `{ error, message, errors: [{ index, field, reason }] }` を返します。クライアント単位のレート制限はどちらの形式にも適用されます。
-- `GET /api/v1/weather` — `WeatherSnapshot` を返します（`?resolution=1..10&window=5..60&model=...&region=APAC|NAM|EUR|OTHER|self&route=...&gap=0..3600`、20 秒キャッシュ、クライアント単位の上限到達時は HTTP `429`＋`Retry-After`）。
+- `GET /api/v1/weather` — `WeatherSnapshot` を返します（`?resolution_minutes=1..10&window_minutes=5..60&model=...&region=APAC|NAM|EUR|OTHER|self&route=...&gap_seconds=0..3600`、20 秒キャッシュ、クライアント単位の上限到達時は HTTP `429`＋`Retry-After`）。
 - `OPTIONS /api/v1/{health,observations,weather}` — 読み取り用 CORS ヘッダ（`Access-Control-Allow-Origin: *`・`Access-Control-Allow-Methods: GET, HEAD, OPTIONS`）付きで `204` を返します。
 - **セルフホスト**: `wrangler.jsonc` に環境固有の Account ID・Zone ID・独自ドメインルートは含めておらず、`"workers_dev": false` を設定しています。自身の Cloudflare アカウントへデプロイする場合:
   - 独自ドメイン指定: `CLOUDFLARE_ACCOUNT_ID=<account_id> pnpm exec wrangler deploy --domains <your-domain>`
