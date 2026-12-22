@@ -10,7 +10,8 @@ import {
 import os from "node:os";
 import path from "node:path";
 
-export const TAIL_READ_BYTES = 256 * 1024;
+export const SCAN_CHUNK_BYTES = 64 * 1024;
+export const MAX_SCAN_BYTES = 8 * 1024 * 1024;
 export const MAX_GAP_SECONDS = 3600;
 export const MAX_FUTURE_SKEW_SECONDS = 300;
 export const ROUTE_AGY_CLI = "agy-cli";
@@ -28,7 +29,9 @@ export const ROUTE_RE = /^[a-z0-9][a-z0-9._-]{1,31}$/;
 export const COARSE_REGIONS = ["APAC", "NAM", "EUR", "OTHER"];
 
 const USER_SETTINGS_CHANGE_TAG = "<USER_SETTINGS_CHANGE>";
-const COARSE_REGION_SET = new Set(COARSE_REGIONS);
+/** `self` is resolved by the server to the region of the connection. */
+const REGION_FILTERS = [...COARSE_REGIONS, "self"];
+const REGION_FILTER_SET = new Set(REGION_FILTERS);
 const UNSIGNED_INT_RE = /^\d+$/;
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -157,14 +160,15 @@ export function parseStrictIntArg(raw, flag, min, max) {
 }
 
 /**
- * Validates and normalizes CLI weather query arguments (`resolution`, `window`, `model`, `region`, `route`).
+ * Validates and normalizes CLI weather query arguments (`resolution`, `window`, `model`, `region`, `route`, `gap`).
  * @param {Record<string, string | undefined>} params
  * @returns {{
  *   resolution_minutes?: number,
  *   window_minutes?: number,
  *   model?: string,
- *   region?: "APAC" | "NAM" | "EUR" | "OTHER",
+ *   region?: "APAC" | "NAM" | "EUR" | "OTHER" | "self",
  *   route?: string,
+ *   gap_seconds?: number,
  * }}
  */
 export function validateWeatherQueryParams(params) {
@@ -172,8 +176,9 @@ export function validateWeatherQueryParams(params) {
    *   resolution_minutes?: number,
    *   window_minutes?: number,
    *   model?: string,
-   *   region?: "APAC" | "NAM" | "EUR" | "OTHER",
+   *   region?: "APAC" | "NAM" | "EUR" | "OTHER" | "self",
    *   route?: string,
+   *   gap_seconds?: number,
    * }} */
   const query = {};
   if (params.resolution !== undefined) {
@@ -197,12 +202,12 @@ export function validateWeatherQueryParams(params) {
     query.model = normalizedModel;
   }
   if (params.region !== undefined) {
-    if (!COARSE_REGION_SET.has(params.region)) {
+    if (!REGION_FILTER_SET.has(params.region)) {
       throw new Error(
-        `Invalid --region (must be one of: ${COARSE_REGIONS.join(", ")}): ${params.region}`,
+        `Invalid --region (must be one of: ${REGION_FILTERS.join(", ")}): ${params.region}`,
       );
     }
-    query.region = /** @type {"APAC" | "NAM" | "EUR" | "OTHER"} */ (
+    query.region = /** @type {"APAC" | "NAM" | "EUR" | "OTHER" | "self"} */ (
       params.region
     );
   }
@@ -214,27 +219,37 @@ export function validateWeatherQueryParams(params) {
     }
     query.route = params.route;
   }
+  if (params.gap !== undefined) {
+    query.gap_seconds = parseStrictIntArg(
+      params.gap,
+      "--gap",
+      0,
+      MAX_GAP_SECONDS,
+    );
+  }
   return query;
 }
 
 /**
- * Classifies cache read ratio into the Embercline read_ratio_band using exact integer arithmetic.
- * 50% boundary (2 * cacheReadTokens <= totalTokens) maps to "25_50" (cache_hit: false).
+ * Classifies cache reads relative to the previous turn's total input into the Embercline
+ * read_ratio_band using exact integer arithmetic.
+ * 50% boundary (2 * cacheReadTokens <= previousTotalTokens) maps to "25_50" (cache_hit: false).
+ * Reads beyond the previous total map to "75_100".
  * @param {number} cacheReadTokens
- * @param {number} totalTokens
+ * @param {number} previousTotalTokens
  * @returns {"0" | "1_25" | "25_50" | "50_75" | "75_100"}
  */
-export function classifyReadRatioBand(cacheReadTokens, totalTokens) {
-  if (cacheReadTokens <= 0 || totalTokens <= 0) {
+export function classifyReadRatioBand(cacheReadTokens, previousTotalTokens) {
+  if (cacheReadTokens <= 0) {
     return "0";
   }
-  if (4 * cacheReadTokens < totalTokens) {
+  if (4 * cacheReadTokens < previousTotalTokens) {
     return "1_25";
   }
-  if (2 * cacheReadTokens <= totalTokens) {
+  if (2 * cacheReadTokens <= previousTotalTokens) {
     return "25_50";
   }
-  if (4 * cacheReadTokens < 3 * totalTokens) {
+  if (4 * cacheReadTokens < 3 * previousTotalTokens) {
     return "50_75";
   }
   return "75_100";
@@ -452,30 +467,116 @@ function containsUserSettingsChange(value) {
 }
 
 /**
- * Reads at most the trailing 256 KiB of `transcript.jsonl` in a single readSync call (O(1)).
- * Drops truncated leading line (when offset > 0) and unterminated trailing line (after last LF).
- * Fails fast on malformed JSON, non-object rows, or invalid PLANNER_RESPONSE created_at.
+ * @typedef {{
+ *   step_index: number,
+ *   epoch: number,
+ *   model: string,
+ *   input_tokens: number,
+ *   cache_read_tokens: number,
+ *   total_tokens: number,
+ *   follows_skipped_row: boolean,
+ * }} TranscriptResponse
+ *
+ * @typedef {{ kind: "response", response: Omit<TranscriptResponse, "follows_skipped_row"> }
+ *   | { kind: "settings_change", step_index: number }
+ *   | { kind: "skipped" }} TranscriptEvent
+ */
+
+/**
+ * Parses one complete transcript row. Returns "skipped" for rows that are not JSON objects and for
+ * PLANNER_RESPONSE rows lacking a required value, and null for rows irrelevant to observations.
+ * @param {string} line
+ * @returns {TranscriptEvent | null}
+ */
+function parseTranscriptRow(line) {
+  let parsed;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return { kind: "skipped" };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { kind: "skipped" };
+  }
+  if (parsed.type === "USER_INPUT") {
+    return Number.isInteger(parsed.step_index) &&
+      containsUserSettingsChange(parsed)
+      ? { kind: "settings_change", step_index: parsed.step_index }
+      : null;
+  }
+  if (parsed.type !== "PLANNER_RESPONSE") {
+    return null;
+  }
+  const epoch = parseInstantEpoch(parsed.created_at);
+  if (
+    epoch === null ||
+    !Number.isInteger(parsed.step_index) ||
+    typeof parsed.model !== "string" ||
+    parsed.model.length === 0 ||
+    !Number.isFinite(parsed.input_tokens) ||
+    parsed.input_tokens < 0 ||
+    !Number.isFinite(parsed.cache_read_tokens) ||
+    parsed.cache_read_tokens < 0
+  ) {
+    return { kind: "skipped" };
+  }
+  return {
+    kind: "response",
+    response: {
+      step_index: parsed.step_index,
+      epoch,
+      model: parsed.model,
+      input_tokens: parsed.input_tokens,
+      cache_read_tokens: parsed.cache_read_tokens,
+      total_tokens: parsed.input_tokens + parsed.cache_read_tokens,
+    },
+  };
+}
+
+/**
+ * Reads `transcript.jsonl` backwards from its end in SCAN_CHUNK_BYTES (64 KiB) steps.
+ * Stops at the cursor's response, at a response older than 60 minutes, or at the start of the
+ * file, so the amount read follows what was written since then, up to `maxScanBytes`.
+ * Ignores a partially read leading row and the unterminated trailing row.
  *
  * @param {string} transcriptPath
+ * @param {{
+ *   cursor: { last_step_index: number } | null,
+ *   nowEpoch: number,
+ *   coverWindow?: boolean,
+ *   maxScanBytes?: number,
+ * }} options `coverWindow` reads past the cursor's response to the start of the last 60 minutes.
  * @returns {{
- *   responses: Array<{
- *     step_index: number,
- *     epoch: number,
- *     model: string,
- *     input_tokens: number,
- *     cache_read_tokens: number,
- *     total_tokens: number,
- *   }>,
+ *   responses: TranscriptResponse[],
  *   settingsChangeSteps: number[],
+ *   skippedRows: number,
  *   bytesRead: number,
+ *   truncated: boolean,
  * }}
  */
-export function scanTranscriptTail(transcriptPath) {
+export function scanTranscript(transcriptPath, options) {
+  const {
+    cursor,
+    nowEpoch,
+    coverWindow = false,
+    maxScanBytes = MAX_SCAN_BYTES,
+  } = options;
+
+  /** @param {TranscriptEvent} event */
+  const endsScan = (event) =>
+    event.kind === "response" &&
+    (nowEpoch - event.response.epoch > MAX_GAP_SECONDS ||
+      (!coverWindow &&
+        cursor !== null &&
+        event.response.step_index <= cursor.last_step_index));
+
+  /** @type {TranscriptEvent[][]} */
+  const blocks = [];
+  let bytesRead = 0;
+  let position = 0;
+
   const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0);
   const fd = openSync(transcriptPath, openFlags);
-  let buf;
-  let readStart = 0;
-  let bytesRead = 0;
   try {
     const stat = fstatSync(fd);
     if (!stat.isFile()) {
@@ -483,110 +584,77 @@ export function scanTranscriptTail(transcriptPath) {
         `Transcript path is not a regular file: ${transcriptPath}`,
       );
     }
-    const size = stat.size;
-    if (size === 0) {
-      return { responses: [], settingsChangeSteps: [], bytesRead: 0 };
-    }
-    readStart = Math.max(0, size - TAIL_READ_BYTES);
-    const readLen = size - readStart;
-    buf = Buffer.allocUnsafe(readLen);
-    bytesRead = readSync(fd, buf, 0, readLen, readStart);
-    if (bytesRead <= 0) {
-      return { responses: [], settingsChangeSteps: [], bytesRead: 0 };
-    }
-    if (bytesRead < readLen) {
-      buf = buf.subarray(0, bytesRead);
+    position = stat.size;
+    const floor = Math.max(0, stat.size - maxScanBytes);
+    let foundLastNewline = false;
+    /** @type {Buffer[]} Read bytes of a row whose start has not been read yet */
+    let rowRest = [];
+
+    for (let done = false; !done && position > floor; ) {
+      const length = Math.min(SCAN_CHUNK_BYTES, position - floor);
+      const chunk = Buffer.allocUnsafe(length);
+      position -= length;
+      if (readSync(fd, chunk, 0, length, position) !== length) {
+        throw new Error(`Transcript shrank while reading: ${transcriptPath}`);
+      }
+      bytesRead += length;
+
+      let body = chunk;
+      if (!foundLastNewline) {
+        body = chunk.subarray(0, chunk.lastIndexOf(0x0a) + 1);
+        if (body.length === 0) {
+          continue;
+        }
+        foundLastNewline = true;
+      }
+      const firstRowStart = position === 0 ? 0 : body.indexOf(0x0a) + 1;
+      if (position > 0 && firstRowStart === 0) {
+        rowRest.unshift(body);
+        continue;
+      }
+      const rows = Buffer.concat([body.subarray(firstRowStart), ...rowRest]);
+      rowRest = [body.subarray(0, firstRowStart)];
+
+      /** @type {TranscriptEvent[]} */
+      const events = [];
+      for (const line of rows.toString("utf8").split("\n")) {
+        const event =
+          line.trim().length === 0 ? null : parseTranscriptRow(line);
+        if (event !== null) {
+          events.push(event);
+        }
+      }
+      blocks.push(events);
+      done = events.some(endsScan);
     }
   } finally {
     closeSync(fd);
   }
 
-  let sliceStart = 0;
-  if (readStart > 0) {
-    const firstNl = buf.indexOf(0x0a);
-    if (firstNl === -1) {
-      return { responses: [], settingsChangeSteps: [], bytesRead };
-    }
-    sliceStart = firstNl + 1;
-  }
-
-  const lastNl = buf.lastIndexOf(0x0a);
-  if (lastNl < sliceStart) {
-    return { responses: [], settingsChangeSteps: [], bytesRead };
-  }
-
-  const text = buf.subarray(sliceStart, lastNl).toString("utf8");
+  /** @type {TranscriptResponse[]} */
   const responses = [];
   const settingsChangeSteps = [];
-
-  for (const line of text.split("\n")) {
-    const rawLine = line.endsWith("\r") ? line.slice(0, -1) : line;
-    if (rawLine.length === 0) {
-      continue;
-    }
-    const maybePlanner = rawLine.includes('"PLANNER_RESPONSE"');
-    const maybeUser = rawLine.includes('"USER_INPUT"');
-    if (!maybePlanner && !maybeUser) {
-      continue;
-    }
-
-    let parsed;
-    try {
-      parsed = JSON.parse(rawLine);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      throw new Error(`Invalid JSON row in ${transcriptPath}: ${msg}`);
-    }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error(
-        `Transcript row is not a JSON object in ${transcriptPath}`,
-      );
-    }
-
-    if (parsed.type === "USER_INPUT") {
-      if (
-        typeof parsed.step_index === "number" &&
-        Number.isInteger(parsed.step_index) &&
-        containsUserSettingsChange(parsed)
-      ) {
-        settingsChangeSteps.push(parsed.step_index);
-      }
-      continue;
-    }
-
-    if (parsed.type === "PLANNER_RESPONSE") {
-      if (
-        typeof parsed.step_index !== "number" ||
-        !Number.isInteger(parsed.step_index) ||
-        typeof parsed.model !== "string" ||
-        parsed.model.length === 0 ||
-        typeof parsed.input_tokens !== "number" ||
-        !Number.isFinite(parsed.input_tokens) ||
-        parsed.input_tokens < 0 ||
-        typeof parsed.cache_read_tokens !== "number" ||
-        !Number.isFinite(parsed.cache_read_tokens) ||
-        parsed.cache_read_tokens < 0
-      ) {
-        continue;
-      }
-      const epoch = parseInstantEpoch(parsed.created_at);
-      if (epoch === null) {
-        throw new Error(
-          `Invalid created_at (${String(parsed.created_at)}) on PLANNER_RESPONSE step_index=${parsed.step_index} in ${transcriptPath}`,
-        );
-      }
-      responses.push({
-        step_index: parsed.step_index,
-        epoch,
-        model: parsed.model,
-        input_tokens: parsed.input_tokens,
-        cache_read_tokens: parsed.cache_read_tokens,
-        total_tokens: parsed.input_tokens + parsed.cache_read_tokens,
-      });
+  let skippedRows = 0;
+  let follows_skipped_row = false;
+  for (const event of blocks.reverse().flat()) {
+    if (event.kind === "skipped") {
+      skippedRows += 1;
+      follows_skipped_row = true;
+    } else if (event.kind === "settings_change") {
+      settingsChangeSteps.push(event.step_index);
+    } else {
+      responses.push({ ...event.response, follows_skipped_row });
+      follows_skipped_row = false;
     }
   }
 
-  return { responses, settingsChangeSteps, bytesRead };
+  return {
+    responses,
+    settingsChangeSteps,
+    skippedRows,
+    bytesRead,
+    truncated: position > 0,
+  };
 }
 
 /**
@@ -605,11 +673,27 @@ function hasSettingsChangeBetween(settingsSteps, prevStep, currStep) {
 }
 
 /**
+ * Seconds from a response to `nowEpoch`; 0 for a response dated in the future.
+ * @param {number} responseEpoch
+ * @param {number} nowEpoch
+ * @returns {number}
+ */
+export function observationAgeSeconds(responseEpoch, nowEpoch) {
+  return Math.max(0, nowEpoch - responseEpoch);
+}
+
+/**
  * Evaluates all unprocessed PLANNER_RESPONSE pairs after `cursor.last_step_index`.
- * Applies all 5 self-inflicted cache-miss exclusions, gap bounds (0..3600), and model format validation.
+ * Applies the self-inflicted cache-miss exclusions, gap bounds (0..3600), and model format validation.
+ * Excludes a pair as `discontinuous` when the response right before it could not be confirmed: a row
+ * between them was skipped, or the scan reached neither the cursor's response nor, without a
+ * cursor, the start of the file.
+ * Excludes every unprocessed pair when the settings hash differs from the cursor's.
+ * Excludes responses from before `installedEpoch` as `before_install`; the first one after it is
+ * still paired with the response right before it.
  * Never includes prompt text, file paths, conversation IDs, user IDs, or settings hashes in observations.
  *
- * @param {ReturnType<typeof scanTranscriptTail>} scan
+ * @param {Pick<ReturnType<typeof scanTranscript>, "responses" | "settingsChangeSteps" | "truncated">} scan
  * @param {{
  *   cursor: {
  *     last_step_index: number,
@@ -621,6 +705,7 @@ function hasSettingsChangeBetween(settingsSteps, prevStep, currStep) {
  *   } | null,
  *   currentSettingsHash: string,
  *   nowEpoch: number,
+ *   installedEpoch?: number,
  * }} options
  * @returns {{
  *   evaluations: Array<{
@@ -632,6 +717,7 @@ function hasSettingsChangeBetween(settingsSteps, prevStep, currStep) {
  *         model: string,
  *         route: "agy-cli",
  *         gap_seconds: number,
+ *         age_seconds: number,
  *         cache_hit: boolean,
  *         read_ratio_band: "0" | "1_25" | "25_50" | "50_75" | "75_100",
  *       },
@@ -641,6 +727,7 @@ function hasSettingsChangeBetween(settingsSteps, prevStep, currStep) {
  *     model: string,
  *     route: "agy-cli",
  *     gap_seconds: number,
+ *     age_seconds: number,
  *     cache_hit: boolean,
  *     read_ratio_band: "0" | "1_25" | "25_50" | "50_75" | "75_100",
  *   }>,
@@ -658,6 +745,7 @@ function hasSettingsChangeBetween(settingsSteps, prevStep, currStep) {
  *       model: string,
  *       route: "agy-cli",
  *       gap_seconds: number,
+ *       age_seconds: number,
  *       cache_hit: boolean,
  *       read_ratio_band: "0" | "1_25" | "25_50" | "50_75" | "75_100",
  *     } | null,
@@ -673,7 +761,7 @@ function hasSettingsChangeBetween(settingsSteps, prevStep, currStep) {
  * }}
  */
 export function evaluateTranscriptPairs(scan, options) {
-  const { cursor, currentSettingsHash, nowEpoch } = options;
+  const { cursor, currentSettingsHash, nowEpoch, installedEpoch = 0 } = options;
   if (typeof nowEpoch !== "number" || !Number.isInteger(nowEpoch)) {
     throw new Error(
       `nowEpoch must be a finite integer Unix epoch in seconds (got ${String(nowEpoch)})`,
@@ -687,9 +775,11 @@ export function evaluateTranscriptPairs(scan, options) {
           epoch: cursor.last_epoch,
           model: cursor.last_model,
           total_tokens: cursor.last_total_tokens,
-          settings_hash: cursor.last_settings_hash,
         }
       : null;
+  const settingsHashChanged =
+    cursor !== null && cursor.last_settings_hash !== currentSettingsHash;
+  let prevConfirmed = cursor === null;
 
   const evaluations = [];
   const observations = [];
@@ -697,6 +787,7 @@ export function evaluateTranscriptPairs(scan, options) {
 
   for (const curr of scan.responses) {
     if (cursor !== null && curr.step_index <= cursor.last_step_index) {
+      prevConfirmed = true;
       continue;
     }
 
@@ -704,12 +795,18 @@ export function evaluateTranscriptPairs(scan, options) {
     let reason = null;
     let observation = null;
 
-    if (prev === null) {
+    if (settingsHashChanged) {
+      reason = "settings_hash_changed";
+    } else if (prev === null && !scan.truncated && !curr.follows_skipped_row) {
       reason = "first_turn";
     } else if (nowEpoch - curr.epoch > MAX_GAP_SECONDS) {
       reason = "stale_observation";
+    } else if (curr.epoch < installedEpoch) {
+      reason = "before_install";
     } else if (curr.epoch - nowEpoch > MAX_FUTURE_SKEW_SECONDS) {
       reason = "future_observation";
+    } else if (prev === null || !prevConfirmed || curr.follows_skipped_row) {
+      reason = "discontinuous";
     } else if (prev.model !== curr.model) {
       reason = "model_mismatch";
     } else if (
@@ -725,8 +822,6 @@ export function evaluateTranscriptPairs(scan, options) {
       curr.total_tokens <= 0
     ) {
       reason = "input_tokens_decreased";
-    } else if (prev.settings_hash !== currentSettingsHash) {
-      reason = "settings_hash_changed";
     } else {
       const gap = curr.epoch - prev.epoch;
       if (!Number.isInteger(gap) || gap < 0 || gap > MAX_GAP_SECONDS) {
@@ -741,10 +836,11 @@ export function evaluateTranscriptPairs(scan, options) {
             model: baseModel,
             route: ROUTE_AGY_CLI,
             gap_seconds: gap,
-            cache_hit: 2 * curr.cache_read_tokens > curr.total_tokens,
+            age_seconds: observationAgeSeconds(curr.epoch, nowEpoch),
+            cache_hit: 2 * curr.cache_read_tokens > prev.total_tokens,
             read_ratio_band: classifyReadRatioBand(
               curr.cache_read_tokens,
-              curr.total_tokens,
+              prev.total_tokens,
             ),
           };
           observations.push(observation);
@@ -779,8 +875,8 @@ export function evaluateTranscriptPairs(scan, options) {
       epoch: curr.epoch,
       model: curr.model,
       total_tokens: curr.total_tokens,
-      settings_hash: currentSettingsHash,
     };
+    prevConfirmed = true;
   }
 
   const nextCursor = plan.length > 0 ? plan[plan.length - 1].cursor : null;

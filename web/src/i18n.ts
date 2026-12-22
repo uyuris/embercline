@@ -1,4 +1,4 @@
-import type { Locale, ResolutionMinutes } from "./types";
+import type { CoarseRegion, Locale, ResolutionMinutes } from "./types";
 
 export interface Messages {
   readonly premiseText: string;
@@ -25,6 +25,7 @@ export interface Messages {
   readonly formatResolution: (minutes: ResolutionMinutes) => string;
   readonly formatGapRange: (startMin: number, endMin: number) => string;
   readonly formatSampleCount: (count: number) => string;
+  readonly formatCallerRegion: (region: CoarseRegion) => string;
 }
 
 const EN_MESSAGES: Messages = {
@@ -68,6 +69,9 @@ const EN_MESSAGES: Messages = {
   formatSampleCount(count: number): string {
     return `${count.toLocaleString("en-US")} samples`;
   },
+  formatCallerRegion(region: CoarseRegion): string {
+    return `Caller ${region}`;
+  },
 };
 
 const JA_MESSAGES: Messages = {
@@ -108,6 +112,9 @@ const JA_MESSAGES: Messages = {
   },
   formatSampleCount(count: number): string {
     return `観測 ${count.toLocaleString("en-US")} 件`;
+  },
+  formatCallerRegion(region: CoarseRegion): string {
+    return `接続元 ${region}`;
   },
 };
 

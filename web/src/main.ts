@@ -299,6 +299,7 @@ class EmberclineHeatmapApp {
   private resolutionGroupEl!: HTMLDivElement;
   private legendNoDataLabelEl!: HTMLSpanElement;
   private totalSamplesEl!: HTMLSpanElement;
+  private callerRegionEl!: HTMLSpanElement;
   private timeEl!: HTMLSpanElement;
   private refreshErrorEl!: HTMLSpanElement;
   private refreshErrorTextEl!: HTMLSpanElement;
@@ -470,6 +471,9 @@ class EmberclineHeatmapApp {
     this.totalSamplesEl = document.createElement("span");
     this.totalSamplesEl.className = "meta-samples";
 
+    this.callerRegionEl = document.createElement("span");
+    this.callerRegionEl.className = "meta-caller";
+
     this.timeEl = document.createElement("span");
     this.timeEl.className = "meta-time";
     this.timeEl.textContent = "--:--:-- UTC";
@@ -487,7 +491,13 @@ class EmberclineHeatmapApp {
       this.refreshErrorTextEl,
     );
 
-    appendNodes(meta, this.totalSamplesEl, this.timeEl, this.refreshErrorEl);
+    appendNodes(
+      meta,
+      this.totalSamplesEl,
+      this.callerRegionEl,
+      this.timeEl,
+      this.refreshErrorEl,
+    );
     appendNodes(toolbar, resolutionControl, legend, meta);
 
     // Main content
@@ -786,6 +796,7 @@ class EmberclineHeatmapApp {
     if (this.viewState.kind === "loading") {
       if (this.lastSnapshot === null) {
         this.totalSamplesEl.textContent = "";
+        this.callerRegionEl.textContent = "";
         this.modelsStackEl.replaceChildren();
         const panel = document.createElement("div");
         panel.className = "state-panel state-loading";
@@ -801,6 +812,7 @@ class EmberclineHeatmapApp {
 
     if (this.viewState.kind === "error") {
       this.totalSamplesEl.textContent = "";
+      this.callerRegionEl.textContent = "";
       this.modelsStackEl.replaceChildren();
       const panel = document.createElement("div");
       panel.className = "state-panel state-error";
@@ -822,6 +834,9 @@ class EmberclineHeatmapApp {
     const summary = aggregateModelHeatmaps(snap, this.resolution);
     this.totalSamplesEl.textContent = msg.formatSampleCount(
       summary.totalSamples,
+    );
+    this.callerRegionEl.textContent = msg.formatCallerRegion(
+      snap.caller_region,
     );
 
     this.modelsStackEl.replaceChildren();
@@ -939,7 +954,7 @@ class EmberclineHeatmapApp {
         const rateStr =
           cell.hitRate === null
             ? msg.popoverNoData
-            : formatHitRatePercent(cell.hitRate);
+            : formatHitRatePercent(cell.hits, cell.total);
         cellEl.setAttribute(
           "aria-label",
           `${model.model} ${regionData.region} ${msg.formatGapRange(cell.gapStartMin, cell.gapEndMin)} ${rateStr} (${cell.hits}/${cell.total})`,
@@ -1151,7 +1166,7 @@ class EmberclineHeatmapApp {
     this.popoverHitValEl.textContent =
       cell.hitRate === null
         ? msg.popoverNoData
-        : formatHitRatePercent(cell.hitRate);
+        : formatHitRatePercent(cell.hits, cell.total);
     this.popoverSamplesValEl.textContent = `${cell.hits} / ${cell.total}`;
     this.popoverTrendValEl.textContent = formatTrendDeltaPoints(
       cell.trendDelta,

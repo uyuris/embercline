@@ -112,11 +112,18 @@ function finalizeCells(
   });
 }
 
-export function formatHitRatePercent(hitRate: number | null): string {
-  if (hitRate === null) {
+/** Takes counts, not a rounded rate: 100% and 0% mean that every observation was a hit or a miss. */
+export function formatHitRatePercent(hits: number, total: number): string {
+  if (total === 0) {
     return "—";
   }
-  return `${Math.round(hitRate * 100)}%`;
+  if (hits === total) {
+    return "100%";
+  }
+  if (hits === 0) {
+    return "0%";
+  }
+  return `${Math.min(99, Math.max(1, Math.round((hits / total) * 100)))}%`;
 }
 
 export function formatTrendDeltaPoints(deltaPt: number | null): string {

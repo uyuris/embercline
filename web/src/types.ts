@@ -45,11 +45,15 @@ export interface WeatherSnapshot {
     model: string | null;
     region: CoarseRegion | null;
     route: string | null;
+    gap_seconds: number | null;
+    gap_bucket_seconds: [number, number] | null;
   };
+  caller_region: CoarseRegion;
   available_models: string[];
   available_regions: CoarseRegion[];
   available_routes: string[];
   total_samples: number;
+  evicted_samples: number;
   overall_hit_rate: number | null;
   overall_trend_delta: number | null;
   series: WeatherSeries[];
@@ -78,6 +82,16 @@ function isNullableNumber(value: unknown): value is number | null {
 
 function isNonNegativeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function isGapBucketSeconds(value: unknown): value is [number, number] {
+  return (
+    Array.isArray(value) &&
+    value.length === 2 &&
+    isNonNegativeInteger(value[0]) &&
+    isNonNegativeInteger(value[1]) &&
+    value[1] > value[0]
+  );
 }
 
 function parseBucket(raw: unknown, index: number): WeatherBucket {
@@ -158,10 +172,12 @@ export function parseWeatherSnapshot(raw: unknown): WeatherSnapshot {
     window_minutes,
     resolution_minutes,
     filters,
+    caller_region,
     available_models,
     available_regions,
     available_routes,
     total_samples,
+    evicted_samples,
     overall_hit_rate,
     overall_trend_delta,
     series,
@@ -172,10 +188,12 @@ export function parseWeatherSnapshot(raw: unknown): WeatherSnapshot {
     !isNonNegativeInteger(window_minutes) ||
     !isNonNegativeInteger(resolution_minutes) ||
     !isRecord(filters) ||
+    !isCoarseRegion(caller_region) ||
     !Array.isArray(available_models) ||
     !Array.isArray(available_regions) ||
     !Array.isArray(available_routes) ||
     !isNonNegativeInteger(total_samples) ||
+    !isNonNegativeInteger(evicted_samples) ||
     !isNullableNumber(overall_hit_rate) ||
     !isNullableNumber(overall_trend_delta) ||
     !Array.isArray(series)
@@ -186,10 +204,16 @@ export function parseWeatherSnapshot(raw: unknown): WeatherSnapshot {
   const filterModel = filters.model;
   const filterRegion = filters.region;
   const filterRoute = filters.route;
+  const filterGapSeconds = filters.gap_seconds;
+  const filterGapBucketSeconds = filters.gap_bucket_seconds;
   if (
     (filterModel !== null && typeof filterModel !== "string") ||
     (filterRegion !== null && !isCoarseRegion(filterRegion)) ||
-    (filterRoute !== null && typeof filterRoute !== "string")
+    (filterRoute !== null && typeof filterRoute !== "string") ||
+    (filterGapSeconds !== null && !isNonNegativeInteger(filterGapSeconds)) ||
+    (filterGapBucketSeconds !== null &&
+      !isGapBucketSeconds(filterGapBucketSeconds)) ||
+    (filterGapSeconds === null) !== (filterGapBucketSeconds === null)
   ) {
     throw new Error("Invalid weather payload: malformed filters");
   }
@@ -212,11 +236,15 @@ export function parseWeatherSnapshot(raw: unknown): WeatherSnapshot {
       model: filterModel,
       region: filterRegion,
       route: filterRoute,
+      gap_seconds: filterGapSeconds,
+      gap_bucket_seconds: filterGapBucketSeconds,
     },
+    caller_region,
     available_models,
     available_regions,
     available_routes,
     total_samples,
+    evicted_samples,
     overall_hit_rate,
     overall_trend_delta,
     series: series.map((item, idx) => parseSeries(item, idx)),

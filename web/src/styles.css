@@ -318,6 +318,7 @@ body {
 }
 
 .meta-samples,
+.meta-caller,
 .meta-time {
   white-space: nowrap;
 }

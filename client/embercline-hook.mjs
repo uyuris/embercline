@@ -14,6 +14,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -27,47 +28,65 @@ import {
   MAX_GAP_SECONDS,
   normalizeBaseModel,
   normalizeEndpointUrl,
+  observationAgeSeconds,
   parseStrictIntArg,
   ROUTE_RE,
   resolveConversationId,
-  scanTranscriptTail,
+  scanTranscript,
   validateWeatherQueryParams,
 } from "./filter.mjs";
 
-const SEND_HTTP_TIMEOUT_MS = 3000;
-const WEATHER_HTTP_TIMEOUT_MS = 5000;
-const MAX_CONVERSATIONS_TRACKED = 64;
+const HTTP_TIMEOUT_MS = 5000;
 export const MAX_BATCH_OBSERVATIONS = 64;
+const MAX_PRINTED_ERRORS = 5;
 const LOCK_ACQUIRE_DEADLINE_MS = 10000;
 const LOCK_BACKOFF_INITIAL_MS = 50;
 const LOCK_BACKOFF_MAX_MS = 400;
 export const LOCK_STALE_TTL_MS = 60_000;
 export const MAX_STDIN_BYTES = 65_536;
-const WEATHER_QUERY_KEYS = ["resolution", "window", "model", "region", "route"];
+const WEATHER_QUERY_KEYS = [
+  "resolution",
+  "window",
+  "model",
+  "region",
+  "route",
+  "gap",
+];
 const SLEEP_BUFFER = new Int32Array(new SharedArrayBuffer(4));
 const HELP_TEXT = [
   "Usage:",
   "  node embercline-hook.mjs [options] [transcript_path]",
-  "  node embercline-hook.mjs --record --model <name> --gap <0..3600> (--hit | --miss | --input-tokens <int> --cache-read-tokens <int>) [--route <slug>] [--url <url>] [--detach]",
+  "  node embercline-hook.mjs --record --model <name> --gap <0..3600> (--hit | --miss | --previous-total-input-tokens <int> --total-input-tokens <int> --cache-read-tokens <int>) [--route <slug>] [--url <url>] [--detach | --test-send]",
   "",
   "Modes:",
   "  (default)        Reads recent agy transcripts (within 60m, or --transcript),",
   "                   sends unsent observations in batches (up to 64) via POST",
-  "                   /api/v1/observations, updates state.json after HTTP 2xx,",
-  "                   and prints WeatherSnapshot JSON (uses GET /api/v1/weather",
-  "                   when 0 observations are pending). Does not read stdin.",
+  "                   /api/v1/observations, advances cursors in state.json after",
+  "                   HTTP 2xx, records the last send result there, and prints",
+  "                   WeatherSnapshot JSON (uses GET /api/v1/weather when 0",
+  "                   observations are pending). Does not read stdin.",
   "  --record         Sends one observation via POST /api/v1/observations and",
   "                   prints response JSON to stdout (or exits 0 immediately",
   "                   after spawning a detached child when --detach is set).",
   "  --read-only      Fetches WeatherSnapshot JSON via GET /api/v1/weather only.",
   "                   Does not read transcripts or read/write state.json.",
-  "  --dry-run <path> Evaluates a transcript locally and prints JSON to stdout.",
-  "                   No network requests; does not modify state.json.",
+  "  --dry-run        Without a path: prints the observation batches the default mode",
+  "                   would send now, as JSON. Accepts --url and --now-epoch. No",
+  "                   network requests; does not write files.",
+  "  --dry-run <path> With a path: prints whether each unprocessed step of that one",
+  "                   transcript is accepted, and the reason if not, as JSON. No",
+  "                   network requests; does not modify state.json.",
+  "  --status         Prints endpoint, Stop hook registration, last send result,",
+  "                   and counts for recent transcripts as JSON. No network",
+  "                   requests; does not write files.",
+  "                   sent_steps: steps of the last 60m up to the saved cursor, except",
+  "                   excluded ones (settings_hash_changed cannot be told apart later",
+  "                   and is included).",
   "  --hook           Stop hook entrypoint: reads hook JSON from stdin, spawns a",
   "                   detached --send child, prints {}, and exits 0.",
   "  --send           Sends unsent observations for --transcript in batches (up to",
-  "                   64) via POST /api/v1/observations and updates state.json",
-  "                   after HTTP 2xx.",
+  "                   64) via POST /api/v1/observations, advances the cursor in",
+  "                   state.json after HTTP 2xx, and records the last send result.",
   "  -h, --help       Show this help and exit 0 without network or state access.",
   "",
   "Options:",
@@ -77,25 +96,27 @@ const HELP_TEXT = [
   "  --resolution <1..10>           Elapsed-time bucket size in minutes (query)",
   "  --window <5..60>               Aggregation window in minutes (query)",
   "  --model <name>                 Base model name (query or --record)",
-  "  --region <APAC|NAM|EUR|OTHER>  Region filter (query)",
+  "  --region <APAC|NAM|EUR|OTHER|self>  Region filter (query); self is the region this connection comes from",
   "  --route <name>                 Route slug (query or --record)",
-  "  --gap <0..3600>                Elapsed seconds since previous turn (--record)",
+  "  --gap <0..3600>                Elapsed seconds since previous turn (query: only the bucket containing it; --record: observed value)",
   "  --hit                          Record cache_hit=true (--record)",
   "  --miss                         Record cache_hit=false (--record)",
-  "  --input-tokens <int>           Non-cached input token count (--record)",
-  "  --cache-read-tokens <int>      Cache-read input token count (--record)",
+  "  --previous-total-input-tokens <int>  Total input token count of the previous turn, including cache reads and cache writes (--record)",
+  "  --total-input-tokens <int>     Total input token count of this turn, including cache reads and cache writes; at least the previous turn's (--record)",
+  "  --cache-read-tokens <int>      Cache-read input token count of this turn (--record)",
   "  --detach                       Send asynchronously in a detached process (--record)",
-  "  --settings-hash <hash>         Settings hash override (--dry-run only)",
+  "  --test-send                    Send the observation to the server, which validates and returns its interpretation without recording it (--record)",
+  "  --settings-hash <hash>         Settings hash override (--dry-run <path> only)",
   "  --now-epoch <sec>              Reference Unix epoch seconds (--dry-run only)",
   "",
   "Paths:",
-  "  1. ~/.local/share/embercline/{filter.mjs,embercline-hook.mjs}  (EMBERCLINE_INSTALL_DIR)",
-  "  2. ~/.config/embercline/config.json                            (EMBERCLINE_CONFIG_FILE)",
-  "  3. ~/.gemini/config/hooks.json                                 (AGY_HOOKS_FILE, skipped with --no-hook)",
-  "  4. ~/.local/state/embercline/state.json                        (EMBERCLINE_STATE_FILE, created at runtime)",
+  "  1. ~/.local/share/embercline/{filter.mjs,embercline-hook.mjs,install.sh}  (EMBERCLINE_INSTALL_DIR)",
+  "  2. ~/.config/embercline/config.json                                       (EMBERCLINE_CONFIG_FILE)",
+  "  3. ~/.gemini/config/hooks.json                                            (AGY_HOOKS_FILE, skipped with --no-hook)",
+  "  4. ~/.local/state/embercline/state.json                                   (EMBERCLINE_STATE_FILE, kept if valid)",
   "",
   "Uninstall:",
-  "  sh client/install.sh --uninstall",
+  "  sh ~/.local/share/embercline/install.sh --uninstall",
   "  (or remove the 4 paths and hooks.embercline in hooks.json manually)",
   "",
   "Environment variables:",
@@ -135,12 +156,23 @@ function getStateFilePath() {
 }
 
 /**
- * Resolves Embercline endpoint URL strictly from CLI flag, EMBERCLINE_URL env,
- * or explicit config file. Fails fast if unset or reserved RFC 2606 example host.
- * @param {string | null} cliUrl
  * @returns {string}
  */
-function resolveEndpointUrl(cliUrl) {
+function getHooksFilePath() {
+  const fromEnv = process.env.AGY_HOOKS_FILE;
+  if (fromEnv && fromEnv.length > 0) {
+    return fromEnv;
+  }
+  return path.join(os.homedir(), ".gemini", "config", "hooks.json");
+}
+
+/**
+ * Looks up the endpoint URL from CLI flag, EMBERCLINE_URL env, or config file.
+ * Returns null if none of them is set; throws on invalid values.
+ * @param {string | null} cliUrl
+ * @returns {string | null}
+ */
+function findEndpointUrl(cliUrl) {
   if (cliUrl && cliUrl.length > 0) {
     return normalizeEndpointUrl(cliUrl);
   }
@@ -159,9 +191,7 @@ function resolveEndpointUrl(cliUrl) {
       "code" in err &&
       err.code === "ENOENT"
     ) {
-      throw new Error(
-        `EMBERCLINE_URL is not set and config file was not found at ${configPath}`,
-      );
+      return null;
     }
     throw err;
   }
@@ -183,6 +213,21 @@ function resolveEndpointUrl(cliUrl) {
     );
   }
   return normalizeEndpointUrl(parsed.url);
+}
+
+/**
+ * Resolves the endpoint URL and fails fast if it is unset.
+ * @param {string | null} cliUrl
+ * @returns {string}
+ */
+function resolveEndpointUrl(cliUrl) {
+  const endpointUrl = findEndpointUrl(cliUrl);
+  if (endpointUrl === null) {
+    throw new Error(
+      `EMBERCLINE_URL is not set and config file was not found at ${getConfigFilePath()}`,
+    );
+  }
+  return endpointUrl;
 }
 
 /**
@@ -214,7 +259,7 @@ function sameFile(a, b) {
 
 /**
  * Probes an existing lock file and removes it if its TTL (60s) has expired
- * or its holder PID is dead or malformed.
+ * or its holder PID is dead or malformed. A lock its holder refreshed in the meantime is kept.
  * @param {string} lockPath
  */
 export function probeAndCleanStaleLock(lockPath) {
@@ -249,7 +294,11 @@ export function probeAndCleanStaleLock(lockPath) {
   } catch {
     currentStat = null;
   }
-  if (currentStat !== null && sameFile(currentStat, readStat)) {
+  if (
+    currentStat !== null &&
+    sameFile(currentStat, readStat) &&
+    currentStat.mtimeMs === readStat.mtimeMs
+  ) {
     rmSync(lockPath, { force: true });
   }
 }
@@ -347,48 +396,121 @@ export function releaseStateLock(lockPath, lockIdentity) {
 }
 
 /**
- * Validates version 1 per-conversation cursor state strictly (fail-fast, no legacy compat).
+ * @typedef {{
+ *   last_step_index: number,
+ *   last_epoch: number,
+ *   last_model: string,
+ *   last_total_tokens: number,
+ *   last_settings_hash: string,
+ *   updated_epoch: number,
+ * }} Cursor
+ *
+ * @typedef {{
+ *   attempted_epoch: number,
+ *   ok_epoch: number | null,
+ *   result: "ok" | "http_error" | "network_error",
+ *   http_status: number | null,
+ *   sent_count: number,
+ * }} LastSend
+ *
+ * @typedef {{
+ *   version: 1,
+ *   installed_epoch: number,
+ *   last_send: LastSend | null,
+ *   conversations: Record<string, Cursor>,
+ * }} State
+ */
+
+/** The state file was read, but its contents are not a valid state. */
+class StateFileError extends Error {}
+
+/**
+ * @param {string} statePath
+ * @param {string} problem
+ * @returns {StateFileError}
+ */
+function stateFileError(statePath, problem) {
+  return new StateFileError(
+    `State file ${statePath} ${problem}; re-run install.sh to recreate it`,
+  );
+}
+
+/**
+ * @param {unknown} value
+ * @returns {value is number}
+ */
+function isNonNegativeInt(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
  * @param {unknown} raw
  * @param {string} statePath
- * @returns {{
- *   version: 1,
- *   conversations: Record<string, {
- *     last_step_index: number,
- *     last_epoch: number,
- *     last_model: string,
- *     last_total_tokens: number,
- *     last_settings_hash: string,
- *     updated_epoch: number,
- *   }>
- * }}
+ * @returns {LastSend | null}
+ */
+function validateLastSend(raw, statePath) {
+  if (raw === null) {
+    return null;
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw stateFileError(
+      statePath,
+      'must contain "last_send" (an object or null)',
+    );
+  }
+  const { attempted_epoch, ok_epoch, result, http_status, sent_count } =
+    /** @type {Record<string, unknown>} */ (raw);
+  if (
+    !isNonNegativeInt(attempted_epoch) ||
+    !(ok_epoch === null || isNonNegativeInt(ok_epoch)) ||
+    !(
+      result === "ok" ||
+      result === "http_error" ||
+      result === "network_error"
+    ) ||
+    !(http_status === null || isNonNegativeInt(http_status)) ||
+    (http_status === null) !== (result === "network_error") ||
+    (result === "ok" && ok_epoch === null) ||
+    !isNonNegativeInt(sent_count)
+  ) {
+    throw stateFileError(statePath, 'has a malformed "last_send"');
+  }
+  return { attempted_epoch, ok_epoch, result, http_status, sent_count };
+}
+
+/**
+ * Validates version 1 state strictly (fail-fast).
+ * @param {unknown} raw
+ * @param {string} statePath
+ * @returns {State}
  */
 function validateState(raw, statePath) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new Error(`State file ${statePath} must be a JSON object`);
+    throw stateFileError(statePath, "must be a JSON object");
   }
   const obj = /** @type {Record<string, unknown>} */ (raw);
   if (obj.version !== 1) {
-    throw new Error(
-      `State file ${statePath} has unsupported version: ${String(obj.version)} (expected 1)`,
+    throw stateFileError(
+      statePath,
+      `has unsupported version: ${String(obj.version)} (expected 1)`,
     );
   }
+  const { installed_epoch } = obj;
+  if (!isNonNegativeInt(installed_epoch)) {
+    throw stateFileError(
+      statePath,
+      'must contain "installed_epoch" (a non-negative integer)',
+    );
+  }
+  const last_send = validateLastSend(obj.last_send, statePath);
   if (
     !obj.conversations ||
     typeof obj.conversations !== "object" ||
     Array.isArray(obj.conversations)
   ) {
-    throw new Error(
-      `State file ${statePath} must contain a "conversations" object`,
-    );
+    throw stateFileError(statePath, 'must contain a "conversations" object');
   }
-  /** @type {Record<string, {
-   *   last_step_index: number,
-   *   last_epoch: number,
-   *   last_model: string,
-   *   last_total_tokens: number,
-   *   last_settings_hash: string,
-   *   updated_epoch: number,
-   * }>} */
+  /** @type {Record<string, Cursor>} */
   const conversations = {};
   for (const [cid, val] of Object.entries(
     /** @type {Record<string, unknown>} */ (obj.conversations),
@@ -399,9 +521,7 @@ function validateState(raw, statePath) {
       typeof val !== "object" ||
       Array.isArray(val)
     ) {
-      throw new Error(
-        `State file ${statePath} has invalid conversation entry "${cid}"`,
-      );
+      throw stateFileError(statePath, "has an invalid conversation entry");
     }
     const c = /** @type {Record<string, unknown>} */ (val);
     if (
@@ -418,9 +538,7 @@ function validateState(raw, statePath) {
       typeof c.updated_epoch !== "number" ||
       !Number.isInteger(c.updated_epoch)
     ) {
-      throw new Error(
-        `State file ${statePath} has malformed cursor for conversation "${cid}"`,
-      );
+      throw stateFileError(statePath, "has a malformed conversation cursor");
     }
     conversations[cid] = {
       last_step_index: c.last_step_index,
@@ -431,12 +549,26 @@ function validateState(raw, statePath) {
       updated_epoch: c.updated_epoch,
     };
   }
-  return { version: 1, conversations };
+  return { version: 1, installed_epoch, last_send, conversations };
 }
 
 /**
- * Reads the per-conversation state file, returning an empty v1 state if ENOENT.
+ * @param {number} installedEpoch
+ * @returns {State}
+ */
+function createEmptyState(installedEpoch) {
+  return {
+    version: 1,
+    installed_epoch: installedEpoch,
+    last_send: null,
+    conversations: {},
+  };
+}
+
+/**
+ * Reads the state file, returning an empty v1 state with `installed_epoch` 0 if ENOENT.
  * @param {string} statePath
+ * @returns {State}
  */
 function readStateFile(statePath) {
   let raw;
@@ -449,46 +581,28 @@ function readStateFile(statePath) {
       "code" in err &&
       err.code === "ENOENT"
     ) {
-      return {
-        state: /** @type {ReturnType<typeof validateState>} */ ({
-          version: 1,
-          conversations: {},
-        }),
-        existed: false,
-      };
+      return createEmptyState(0);
     }
     throw err;
   }
   let parsed;
   try {
     parsed = JSON.parse(raw);
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    throw new Error(`Invalid JSON in state file ${statePath}: ${msg}`);
+  } catch {
+    throw stateFileError(statePath, "is not valid JSON");
   }
-  return { state: validateState(parsed, statePath), existed: true };
+  return validateState(parsed, statePath);
 }
 
 /**
- * Prunes conversations to at most MAX_CONVERSATIONS_TRACKED (64) by updated_epoch ascending.
- * @param {ReturnType<typeof validateState>} state
+ * Removes cursors last updated more than 60 minutes ago.
+ * @param {State} state
+ * @param {number} nowEpoch
  */
-function pruneConversations(state) {
-  const keys = Object.keys(state.conversations);
-  if (keys.length <= MAX_CONVERSATIONS_TRACKED) {
-    return;
-  }
-  keys.sort((a, b) => {
-    const entryA = state.conversations[a];
-    const entryB = state.conversations[b];
-    const diff = (entryA?.updated_epoch ?? 0) - (entryB?.updated_epoch ?? 0);
-    return diff !== 0 ? diff : a.localeCompare(b);
-  });
-  const toRemove = keys.length - MAX_CONVERSATIONS_TRACKED;
-  for (let i = 0; i < toRemove; i += 1) {
-    const key = keys[i];
-    if (key !== undefined) {
-      delete state.conversations[key];
+function pruneConversations(state, nowEpoch) {
+  for (const [cid, cursor] of Object.entries(state.conversations)) {
+    if (nowEpoch - cursor.updated_epoch > MAX_GAP_SECONDS) {
+      delete state.conversations[cid];
     }
   }
 }
@@ -496,7 +610,7 @@ function pruneConversations(state) {
 /**
  * Atomically persists the state file via temp file + rename.
  * @param {string} statePath
- * @param {ReturnType<typeof validateState>} state
+ * @param {State} state
  */
 function writeStateFileAtomic(statePath, state) {
   const dir = path.dirname(statePath);
@@ -522,38 +636,158 @@ function writeStateFileAtomic(statePath, state) {
 }
 
 /**
- * Re-acquires the state lock and merges reached cursors monotonically into state.json.
- * Existing cursors that are already ahead are never regressed.
+ * Prepares the state file at install time while holding the state lock. A valid file is left
+ * untouched; a missing or invalid one is replaced by an empty state installed now.
+ * Throws when the lock cannot be acquired or the file cannot be read.
  * @param {string} statePath
- * @param {Map<string, {
- *   last_step_index: number,
- *   last_epoch: number,
- *   last_model: string,
- *   last_total_tokens: number,
- *   last_settings_hash: string,
- *   updated_epoch: number,
- * }>} reachedCursors
+ * @returns {"kept" | "created" | "recreated"}
  */
-function commitCursorsMonotonic(statePath, reachedCursors) {
-  if (reachedCursors.size === 0) {
-    return;
-  }
+export function prepareStateFile(statePath) {
   const lockPath = `${statePath}.lock`;
   const lockIdentity = acquireStateLock(lockPath);
   try {
-    const { state } = readStateFile(statePath);
-    let mutated = false;
-    for (const [cid, candidate] of reachedCursors) {
-      const existing = state.conversations[cid];
-      if (!existing || candidate.last_step_index > existing.last_step_index) {
-        state.conversations[cid] = candidate;
-        mutated = true;
+    /** @type {"created" | "recreated"} */
+    let result = "created";
+    if (statSync(statePath, { throwIfNoEntry: false }) !== undefined) {
+      try {
+        readStateFile(statePath);
+        return "kept";
+      } catch (err) {
+        if (!(err instanceof StateFileError)) {
+          throw err;
+        }
+        result = "recreated";
       }
     }
-    if (mutated) {
-      pruneConversations(state);
-      writeStateFileAtomic(statePath, state);
+    writeStateFileAtomic(
+      statePath,
+      createEmptyState(Math.floor(Date.now() / 1000)),
+    );
+    return result;
+  } finally {
+    releaseStateLock(lockPath, lockIdentity);
+  }
+}
+
+/**
+ * Accumulates the observation POSTs of one run into a single `last_send` value:
+ * the result of the latest POST, the latest accepted epoch, and the total accepted count.
+ */
+function createSendRecorder() {
+  /** @type {LastSend | null} */
+  let lastSend = null;
+  return {
+    /**
+     * @param {number} attemptedEpoch
+     * @param {number | null} httpStatus null when no response was received
+     * @param {number} observationCount
+     * @returns {LastSend}
+     */
+    record(attemptedEpoch, httpStatus, observationCount) {
+      const ok = httpStatus !== null && httpStatus >= 200 && httpStatus < 300;
+      lastSend = {
+        attempted_epoch: attemptedEpoch,
+        ok_epoch: ok ? attemptedEpoch : (lastSend?.ok_epoch ?? null),
+        result: ok
+          ? "ok"
+          : httpStatus === null
+            ? "network_error"
+            : "http_error",
+        http_status: httpStatus,
+        sent_count: (lastSend?.sent_count ?? 0) + (ok ? observationCount : 0),
+      };
+      return lastSend;
+    },
+  };
+}
+
+/**
+ * Merges a run's `last_send` into the stored one. The later attempt wins, and
+ * `ok_epoch` keeps the latest success of either.
+ * @param {LastSend | null} existing
+ * @param {LastSend} candidate
+ * @returns {LastSend}
+ */
+function mergeLastSend(existing, candidate) {
+  if (existing === null) {
+    return candidate;
+  }
+  const latest =
+    candidate.attempted_epoch >= existing.attempted_epoch
+      ? candidate
+      : existing;
+  const okEpoch = Math.max(existing.ok_epoch ?? -1, candidate.ok_epoch ?? -1);
+  return { ...latest, ok_epoch: okEpoch === -1 ? null : okEpoch };
+}
+
+/**
+ * Holds the state lock from reading the cursors until the last POST result is saved.
+ * @typedef {{
+ *   installedEpoch: number,
+ *   cursorOf: (conversationId: string) => Cursor | null,
+ *   advance: (conversationId: string, cursor: Cursor) => void,
+ *   refreshLock: () => void,
+ *   recordPost: (attemptedEpoch: number, httpStatus: number | null, observationCount: number) => void,
+ *   save: () => void,
+ * }} SendSession
+ */
+
+/**
+ * Runs `action` while holding the state lock. The state is read once; `advance` and
+ * `recordPost` change it in memory and `save` writes it if it changed.
+ * `refreshLock` (before each POST) and `save` throw once another process took the lock over.
+ * @template T
+ * @param {string} statePath
+ * @param {(session: SendSession) => Promise<T>} action
+ * @returns {Promise<T>}
+ */
+async function withSendSession(statePath, action) {
+  const lockPath = `${statePath}.lock`;
+  const lockIdentity = acquireStateLock(lockPath);
+  const assertLockOwned = () => {
+    const currentStat = lstatSync(lockPath, { throwIfNoEntry: false });
+    if (
+      currentStat === undefined ||
+      currentStat.dev !== lockIdentity.dev ||
+      currentStat.ino !== lockIdentity.ino
+    ) {
+      throw new Error(`Lost the state lock while sending: ${lockPath}`);
     }
+  };
+  try {
+    const state = readStateFile(statePath);
+    const previousSend = state.last_send;
+    const recorder = createSendRecorder();
+    let changed = false;
+    return await action({
+      installedEpoch: state.installed_epoch,
+      cursorOf: (conversationId) => state.conversations[conversationId] ?? null,
+      advance(conversationId, cursor) {
+        state.conversations[conversationId] = cursor;
+        changed = true;
+      },
+      refreshLock() {
+        assertLockOwned();
+        const now = new Date();
+        utimesSync(lockPath, now, now);
+      },
+      recordPost(attemptedEpoch, httpStatus, observationCount) {
+        state.last_send = mergeLastSend(
+          previousSend,
+          recorder.record(attemptedEpoch, httpStatus, observationCount),
+        );
+        changed = true;
+      },
+      save() {
+        if (!changed) {
+          return;
+        }
+        assertLockOwned();
+        pruneConversations(state, Math.floor(Date.now() / 1000));
+        writeStateFileAtomic(statePath, state);
+        changed = false;
+      },
+    });
   } finally {
     releaseStateLock(lockPath, lockIdentity);
   }
@@ -634,7 +868,7 @@ function getAgyHomeDir() {
 
 /**
  * Discovers fresh agy transcripts under `<home>/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl`.
- * Returns at most MAX_CONVERSATIONS_TRACKED (64) latest conversations ordered by mtimeMs ascending.
+ * Returns the conversations modified within the last 60 minutes ordered by mtimeMs ascending.
  * @param {number} nowMs
  * @returns {Array<{ conversationId: string, transcriptPath: string, mtimeMs: number }>}
  */
@@ -703,9 +937,6 @@ function discoverFreshTranscripts(nowMs) {
       ? a.mtimeMs - b.mtimeMs
       : a.conversationId.localeCompare(b.conversationId),
   );
-  if (candidates.length > MAX_CONVERSATIONS_TRACKED) {
-    return candidates.slice(-MAX_CONVERSATIONS_TRACKED);
-  }
   return candidates;
 }
 
@@ -714,7 +945,7 @@ function discoverFreshTranscripts(nowMs) {
  * @param {string[]} argv
  */
 export function parseArgs(argv) {
-  /** @type {"default" | "hook" | "send" | "dry-run" | "read-only" | "record" | "help"} */
+  /** @type {"default" | "hook" | "send" | "dry-run" | "read-only" | "record" | "status" | "help"} */
   let mode = "default";
   let modeExplicit = false;
   let transcriptPath = null;
@@ -723,20 +954,21 @@ export function parseArgs(argv) {
   let settingsHash = null;
   /** @type {number | null} */
   let nowEpoch = null;
-  /** @type {string | null} */
-  let gapRaw = null;
   let hitFlag = false;
   let missFlag = false;
   /** @type {string | null} */
-  let inputTokensRaw = null;
+  let previousTotalInputTokensRaw = null;
+  /** @type {string | null} */
+  let totalInputTokensRaw = null;
   /** @type {string | null} */
   let cacheReadTokensRaw = null;
   let detachFlag = false;
+  let testSendFlag = false;
   /** @type {Record<string, string>} */
   const weatherParams = {};
 
   /**
-   * @param {"hook" | "send" | "dry-run" | "read-only" | "record" | "help"} nextMode
+   * @param {"hook" | "send" | "dry-run" | "read-only" | "record" | "status" | "help"} nextMode
    * @param {string} flag
    */
   function setMode(nextMode, flag) {
@@ -763,6 +995,8 @@ export function parseArgs(argv) {
       setMode("hook", arg);
     } else if (arg === "--send") {
       setMode("send", arg);
+    } else if (arg === "--status") {
+      setMode("status", arg);
     } else if (arg === "--record") {
       setMode("record", arg);
     } else if (arg === "--dry-run") {
@@ -792,21 +1026,23 @@ export function parseArgs(argv) {
     } else if (arg === "--now-epoch") {
       nowEpoch = parseStrictIntArg(requireValue(arg, i), arg, 0);
       i += 1;
-    } else if (arg === "--gap") {
-      gapRaw = requireValue(arg, i);
-      i += 1;
     } else if (arg === "--hit") {
       hitFlag = true;
     } else if (arg === "--miss") {
       missFlag = true;
-    } else if (arg === "--input-tokens") {
-      inputTokensRaw = requireValue(arg, i);
+    } else if (arg === "--previous-total-input-tokens") {
+      previousTotalInputTokensRaw = requireValue(arg, i);
+      i += 1;
+    } else if (arg === "--total-input-tokens") {
+      totalInputTokensRaw = requireValue(arg, i);
       i += 1;
     } else if (arg === "--cache-read-tokens") {
       cacheReadTokensRaw = requireValue(arg, i);
       i += 1;
     } else if (arg === "--detach") {
       detachFlag = true;
+    } else if (arg === "--test-send") {
+      testSendFlag = true;
     } else if (arg.startsWith("--")) {
       const key = arg.slice(2);
       if (WEATHER_QUERY_KEYS.includes(key)) {
@@ -829,12 +1065,13 @@ export function parseArgs(argv) {
     url,
     settingsHash,
     nowEpoch,
-    gapRaw,
     hitFlag,
     missFlag,
-    inputTokensRaw,
+    previousTotalInputTokensRaw,
+    totalInputTokensRaw,
     cacheReadTokensRaw,
     detachFlag,
+    testSendFlag,
     weatherParams,
   };
 }
@@ -868,11 +1105,14 @@ export async function fetchWeatherSnapshot(endpointUrl, validatedQuery) {
   if (validatedQuery.route !== undefined) {
     weatherUrl.searchParams.set("route", validatedQuery.route);
   }
+  if (validatedQuery.gap_seconds !== undefined) {
+    weatherUrl.searchParams.set("gap", String(validatedQuery.gap_seconds));
+  }
   const response = await fetch(weatherUrl, {
     method: "GET",
     headers: { accept: "application/json" },
     redirect: "error",
-    signal: AbortSignal.timeout(WEATHER_HTTP_TIMEOUT_MS),
+    signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
   });
   if (!response.ok) {
     throw new Error(`GET ${weatherUrl} failed with HTTP ${response.status}`);
@@ -903,24 +1143,28 @@ function runDryRun(
     required: false,
   });
   let cursor = null;
+  let installedEpoch = 0;
   if (conversationId !== null) {
-    const { state } = readStateFile(getStateFilePath());
+    const state = readStateFile(getStateFilePath());
+    installedEpoch = state.installed_epoch;
     cursor = state.conversations[conversationId] ?? null;
   }
   const currentSettingsHash = computeLocalSettingsHash({
     override: cliSettingsHash,
   });
-  const scan = scanTranscriptTail(transcriptPath);
   const nowEpoch = cliNowEpoch ?? Math.floor(Date.now() / 1000);
+  const scan = scanTranscript(transcriptPath, { cursor, nowEpoch });
   const { evaluations, observations } = evaluateTranscriptPairs(scan, {
     cursor,
     currentSettingsHash,
     nowEpoch,
+    installedEpoch,
   });
 
   const output = {
     conversation_id: conversationId,
     bytes_read: scan.bytesRead,
+    skipped_rows: scan.skippedRows,
     accepted_count: observations.length,
     filtered_count: evaluations.length - observations.length,
     evaluations,
@@ -929,112 +1173,421 @@ function runDryRun(
 }
 
 /**
- * Groups a conversation's step plan into batches of at most MAX_BATCH_OBSERVATIONS (64),
- * tracking the leading excluded cursor and the cursor reached after each accepted chunk.
- * @param {ReturnType<typeof evaluateTranscriptPairs>["plan"]} plan
+ * Prints the observation batches the default mode would send at the same moment, without
+ * network access, locks, or writes. The output has no conversation IDs, paths, step numbers,
+ * or settings hashes.
+ * @param {string | null} cliUrl
+ * @param {number | null} cliNowEpoch
  */
-function buildPlanChunks(plan) {
-  /** @type {ReturnType<typeof evaluateTranscriptPairs>["plan"][number]["cursor"] | null} */
-  let leadingCursor = null;
-  /** @type {Array<{
-   *   observations: Array<NonNullable<ReturnType<typeof evaluateTranscriptPairs>["plan"][number]["observation"]>>,
-   *   cursorAfterChunk: ReturnType<typeof evaluateTranscriptPairs>["plan"][number]["cursor"],
-   * }>} */
-  const chunks = [];
-  /** @type {Array<NonNullable<ReturnType<typeof evaluateTranscriptPairs>["plan"][number]["observation"]>>} */
-  let currentObs = [];
-  /** @type {ReturnType<typeof evaluateTranscriptPairs>["plan"][number]["cursor"] | null} */
-  let currentCursor = null;
+function runPreview(cliUrl, cliNowEpoch) {
+  const nowMs = cliNowEpoch !== null ? cliNowEpoch * 1000 : Date.now();
+  const nowEpoch = Math.floor(nowMs / 1000);
+  const state = readStateFile(getStateFilePath());
+  const endpointUrl = findEndpointUrl(cliUrl);
+  const evaluated = evaluateTargets(discoverFreshTranscripts(nowMs), {
+    cursorOf: (conversationId) => state.conversations[conversationId] ?? null,
+    installedEpoch: state.installed_epoch,
+    currentSettingsHash: computeLocalSettingsHash(),
+    nowEpoch,
+    skipUnreadable: true,
+  });
 
-  for (const step of plan) {
-    if (step.observation === null) {
-      if (chunks.length === 0 && currentObs.length === 0) {
-        leadingCursor = step.cursor;
-      } else if (currentObs.length > 0) {
-        currentCursor = step.cursor;
-      } else {
-        const prevChunk = chunks[chunks.length - 1];
-        if (prevChunk !== undefined) {
-          prevChunk.cursorAfterChunk = step.cursor;
-        }
+  /** @type {Array<{ observations: Observation[] }>} */
+  const batches = [];
+  let pendingObservations = 0;
+  /** @type {Record<string, number>} */
+  const excludedSteps = {};
+  for (const { plan, evaluations } of evaluated) {
+    for (let start = 0; start < plan.length; ) {
+      const { observations, next } = takeBatch(plan, start, nowEpoch);
+      start = next;
+      if (observations.length > 0) {
+        batches.push({ observations });
+        pendingObservations += observations.length;
       }
-      continue;
     }
-    if (currentObs.length >= MAX_BATCH_OBSERVATIONS && currentCursor !== null) {
-      chunks.push({
-        observations: currentObs,
-        cursorAfterChunk: currentCursor,
-      });
-      currentObs = [];
-      currentCursor = null;
+    for (const { reason } of evaluations) {
+      if (reason !== null) {
+        countExcluded(excludedSteps, reason);
+      }
     }
-    currentObs.push(step.observation);
-    currentCursor = step.cursor;
   }
 
-  if (currentObs.length > 0 && currentCursor !== null) {
-    chunks.push({
-      observations: currentObs,
-      cursorAfterChunk: currentCursor,
-    });
-  }
-
-  return { leadingCursor, chunks };
+  const output = {
+    endpoint_url: endpointUrl,
+    evaluated_at: nowEpoch,
+    pending_observations: pendingObservations,
+    batches,
+    excluded_steps: excludedSteps,
+  };
+  process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
 }
 
 /**
- * Sends a batch of observations (`{ observations: [...] }`) fail-open on network/HTTP errors.
- * @param {string} endpointUrl
- * @param {unknown[]} observations
- * @param {number} timeoutMs
- * @returns {Promise<boolean>}
+ * Checks whether hooks.json has a command under hooks.embercline Stop.
+ * @returns {boolean}
  */
-async function postObservationsBatchFailOpen(
-  endpointUrl,
-  observations,
-  timeoutMs,
-) {
+function readStopHookRegistered() {
+  const hooksPath = getHooksFilePath();
+  let raw;
   try {
-    const response = await fetch(`${endpointUrl}/api/v1/observations`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ observations }),
-      redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    return response.ok;
-  } catch {
+    raw = readFileSync(hooksPath, "utf8");
+  } catch (err) {
+    if (
+      err &&
+      typeof err === "object" &&
+      "code" in err &&
+      err.code === "ENOENT"
+    ) {
+      return false;
+    }
+    throw err;
+  }
+  if (raw.trim().length === 0) {
     return false;
   }
+  let hooks;
+  try {
+    hooks = JSON.parse(raw);
+  } catch {
+    throw new Error(`Hooks file ${hooksPath} is not valid JSON`);
+  }
+  if (!hooks || typeof hooks !== "object" || Array.isArray(hooks)) {
+    throw new Error(`Hooks file ${hooksPath} must be a JSON object`);
+  }
+  const stop = hooks.embercline?.Stop;
+  return (
+    Array.isArray(stop) &&
+    stop.some(
+      (entry) => typeof entry?.command === "string" && entry.command.length > 0,
+    )
+  );
 }
 
 /**
- * Sends the final batch of observations together with weather query in one round-trip
- * and returns `body.snapshot` (WeatherSnapshot). Throws on HTTP/network/schema error.
+ * @param {Record<string, number>} excludedSteps
+ * @param {string} reason
+ */
+function countExcluded(excludedSteps, reason) {
+  excludedSteps[reason] = (excludedSteps[reason] ?? 0) + 1;
+}
+
+/**
+ * Counts sent, pending, and excluded steps in the transcripts the default mode would scan.
+ * Steps up to the cursor are re-evaluated from the transcript, limited to the last 60 minutes;
+ * steps after it get the same evaluation as the next send.
+ * @param {State} state
+ * @param {number} nowMs
+ */
+function summarizeRecentTranscripts(state, nowMs) {
+  const nowEpoch = Math.floor(nowMs / 1000);
+  const currentSettingsHash = computeLocalSettingsHash();
+  let conversations = 0;
+  let sentSteps = 0;
+  let pendingObservations = 0;
+  /** @type {number | null} */
+  let oldestPendingEpoch = null;
+  /** @type {Record<string, number>} */
+  const excludedSteps = {};
+
+  for (const target of discoverFreshTranscripts(nowMs)) {
+    const cursor = state.conversations[target.conversationId] ?? null;
+    let scan;
+    try {
+      scan = scanTranscript(target.transcriptPath, {
+        cursor,
+        nowEpoch,
+        coverWindow: true,
+      });
+    } catch {
+      // Same isolation as the default mode: skip only this conversation
+      continue;
+    }
+    conversations += 1;
+
+    if (cursor !== null) {
+      const processed = evaluateTranscriptPairs(
+        {
+          ...scan,
+          responses: scan.responses.filter(
+            (r) => r.step_index <= cursor.last_step_index,
+          ),
+        },
+        {
+          cursor: null,
+          currentSettingsHash,
+          nowEpoch,
+          installedEpoch: state.installed_epoch,
+        },
+      );
+      for (const [i, step] of processed.plan.entries()) {
+        // The first step of a truncated scan has no visible predecessor to evaluate against
+        if (
+          (i === 0 && scan.truncated) ||
+          nowEpoch - step.cursor.last_epoch > MAX_GAP_SECONDS
+        ) {
+          continue;
+        }
+        const reason = processed.evaluations[i]?.reason ?? null;
+        if (reason === null) {
+          sentSteps += 1;
+        } else {
+          countExcluded(excludedSteps, reason);
+        }
+      }
+    }
+
+    const upcoming = evaluateTranscriptPairs(scan, {
+      cursor,
+      currentSettingsHash,
+      nowEpoch,
+      installedEpoch: state.installed_epoch,
+    });
+    for (const [i, step] of upcoming.plan.entries()) {
+      const reason = upcoming.evaluations[i]?.reason ?? null;
+      if (reason === null) {
+        pendingObservations += 1;
+        oldestPendingEpoch = Math.min(
+          oldestPendingEpoch ?? step.cursor.last_epoch,
+          step.cursor.last_epoch,
+        );
+      } else {
+        countExcluded(excludedSteps, reason);
+      }
+    }
+  }
+
+  return {
+    window_minutes: MAX_GAP_SECONDS / 60,
+    conversations,
+    sent_steps: sentSteps,
+    pending_observations: pendingObservations,
+    oldest_pending_age_seconds:
+      oldestPendingEpoch === null
+        ? null
+        : Math.max(0, nowEpoch - oldestPendingEpoch),
+    excluded_steps: excludedSteps,
+  };
+}
+
+/**
+ * Prints local delivery status as JSON without network access, locks, or writes.
+ */
+function runStatus() {
+  const state = readStateFile(getStateFilePath());
+  const output = {
+    endpoint_url: findEndpointUrl(null),
+    stop_hook_registered: readStopHookRegistered(),
+    last_send: state.last_send,
+    recent: summarizeRecentTranscripts(state, Date.now()),
+  };
+  process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
+}
+
+/**
+ * @typedef {ReturnType<typeof evaluateTranscriptPairs>["plan"]} Plan
+ * @typedef {NonNullable<Plan[number]["observation"]>} Observation
+ */
+
+/**
+ * @param {Plan[number]} step
+ * @param {number} nowEpoch
+ * @returns {boolean} false for excluded steps and for observations that are stale by now
+ */
+function isSendable(step, nowEpoch) {
+  return (
+    step.observation !== null &&
+    nowEpoch - step.cursor.last_epoch <= MAX_GAP_SECONDS
+  );
+}
+
+/**
+ * Takes the next batch of at most MAX_BATCH_OBSERVATIONS (64) from a plan, with each
+ * `age_seconds` measured at `nowEpoch`. Steps that are not sent are passed over: those before
+ * the first observation up to `leadingCursor`, later ones up to `cursor`.
+ * @param {Plan} plan
+ * @param {number} start
+ * @param {number} nowEpoch
+ */
+function takeBatch(plan, start, nowEpoch) {
+  /** @type {Observation[]} */
+  const observations = [];
+  /** @type {Cursor | null} */
+  let leadingCursor = null;
+  /** @type {Cursor | null} */
+  let cursor = null;
+  let next = start;
+  for (; next < plan.length; next += 1) {
+    const step = /** @type {Plan[number]} */ (plan[next]);
+    if (step.observation !== null && isSendable(step, nowEpoch)) {
+      if (observations.length === MAX_BATCH_OBSERVATIONS) {
+        break;
+      }
+      observations.push({
+        ...step.observation,
+        age_seconds: observationAgeSeconds(step.cursor.last_epoch, nowEpoch),
+      });
+    } else if (observations.length === 0) {
+      leadingCursor = step.cursor;
+    }
+    cursor = step.cursor;
+  }
+  return { observations, leadingCursor, cursor, next };
+}
+
+/**
+ * Reads the `message` and `errors` of an HTTP 400 as indented lines, one per error up to
+ * MAX_PRINTED_ERRORS, with control and format characters replaced. Returns no lines for any
+ * other status or for a body of another shape.
+ * @param {Response} response
+ * @returns {Promise<string[]>}
+ */
+async function readRejectionLines(response) {
+  if (response.status !== 400) {
+    return [];
+  }
+  /** @type {any} */
+  let body;
+  try {
+    body = await response.json();
+  } catch {
+    return [];
+  }
+  if (
+    typeof body?.message !== "string" ||
+    !Array.isArray(body.errors) ||
+    !body.errors.every(
+      (/** @type {any} */ e) =>
+        Number.isInteger(e?.index) &&
+        typeof e.field === "string" &&
+        typeof e.reason === "string",
+    )
+  ) {
+    return [];
+  }
+  /** @type {Array<{ index: number, field: string, reason: string }>} */
+  const errors = body.errors;
+  const lines = [
+    body.message,
+    ...errors
+      .slice(0, MAX_PRINTED_ERRORS)
+      .map((e) => `[${e.index}] ${e.field}: ${e.reason}`),
+  ];
+  if (errors.length > MAX_PRINTED_ERRORS) {
+    lines.push(`... and ${errors.length - MAX_PRINTED_ERRORS} more`);
+  }
+  return lines.map(
+    (line) => `  ${line.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "\uFFFD")}`,
+  );
+}
+
+/**
+ * Describes a failed observation POST: the URL and status, then the details of an HTTP 400.
+ * @param {string} postUrl
+ * @param {Response} response
+ * @returns {Promise<string>}
+ */
+async function describeFailedPost(postUrl, response) {
+  return [
+    `POST ${postUrl} failed with HTTP ${response.status}`,
+    ...(await readRejectionLines(response)),
+  ].join("\n");
+}
+
+/**
+ * Sends the plans in batches, one POST at a time, and saves the reached cursor and `last_send`
+ * after every POST. A conversation stops at its first failed POST.
+ * With `query`, the last POST carries it, and its response is returned.
+ * Throws after all conversations if a POST got HTTP 400 or the one with `query` failed.
+ * @param {SendSession} session
  * @param {string} endpointUrl
- * @param {unknown[]} observations
- * @param {ReturnType<typeof validateWeatherQueryParams>} query
+ * @param {Array<{ conversationId: string, plan: Plan }>} plans
+ * @param {ReturnType<typeof validateWeatherQueryParams> | null} query
+ * @returns {Promise<Response | null>}
+ */
+async function sendPlans(session, endpointUrl, plans, query) {
+  const postUrl = `${endpointUrl}/api/v1/observations`;
+  /** @type {Response | null} */
+  let queried = null;
+  /** @type {string[]} */
+  const failures = [];
+  for (const [index, { conversationId, plan }] of plans.entries()) {
+    for (let start = 0; start < plan.length; ) {
+      const nowEpoch = Math.floor(Date.now() / 1000);
+      const batch = takeBatch(plan, start, nowEpoch);
+      start = batch.next;
+      if (batch.leadingCursor !== null) {
+        session.advance(conversationId, batch.leadingCursor);
+      }
+      if (batch.observations.length === 0) {
+        break;
+      }
+      const isLast =
+        start === plan.length &&
+        !plans
+          .slice(index + 1)
+          .some((later) => later.plan.some((s) => isSendable(s, nowEpoch)));
+      const withQuery = query !== null && isLast;
+
+      session.refreshLock();
+      /** @type {Response | null} */
+      let response = null;
+      let networkError = "";
+      try {
+        response = await fetch(postUrl, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            accept: "application/json",
+          },
+          body: JSON.stringify({
+            observations: batch.observations,
+            ...(withQuery && { query }),
+          }),
+          redirect: "error",
+          signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+        });
+      } catch (err) {
+        networkError = err instanceof Error ? err.message : String(err);
+      }
+      session.recordPost(
+        nowEpoch,
+        response?.status ?? null,
+        batch.observations.length,
+      );
+      if (response?.ok && batch.cursor !== null) {
+        session.advance(conversationId, batch.cursor);
+      }
+      session.save();
+      if (!response?.ok) {
+        if (withQuery || response?.status === 400) {
+          failures.push(
+            response === null
+              ? networkError
+              : await describeFailedPost(postUrl, response),
+          );
+        }
+        break;
+      }
+      if (withQuery) {
+        queried = response;
+      }
+    }
+  }
+  session.save();
+  if (failures.length > 0) {
+    throw new Error(failures.join("\n"));
+  }
+  return queried;
+}
+
+/**
+ * Reads `body.snapshot` (WeatherSnapshot) from an accepted POST response.
+ * @param {Response} response
+ * @param {string} endpointUrl
  * @returns {Promise<Record<string, unknown>>}
  */
-async function postObservationsBatchAndFetchSnapshot(
-  endpointUrl,
-  observations,
-  query,
-) {
-  const postUrl = `${endpointUrl}/api/v1/observations`;
-  const response = await fetch(postUrl, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      accept: "application/json",
-    },
-    body: JSON.stringify({ observations, query }),
-    redirect: "error",
-    signal: AbortSignal.timeout(WEATHER_HTTP_TIMEOUT_MS),
-  });
-  if (!response.ok) {
-    throw new Error(`POST ${postUrl} failed with HTTP ${response.status}`);
-  }
+async function readPostedSnapshot(response, endpointUrl) {
   const body = await response.json();
   if (
     !body ||
@@ -1046,7 +1599,7 @@ async function postObservationsBatchAndFetchSnapshot(
     Array.isArray(body.snapshot)
   ) {
     throw new Error(
-      `POST ${postUrl} response did not contain a valid "snapshot" object`,
+      `POST ${endpointUrl}/api/v1/observations response did not contain a valid "snapshot" object`,
     );
   }
   return /** @type {Record<string, unknown>} */ (body.snapshot);
@@ -1060,11 +1613,15 @@ async function postObservationsBatchAndFetchSnapshot(
  *   gap_seconds: number,
  *   route?: string,
  *   cache_hit?: boolean,
- *   input_tokens?: number,
+ *   previous_total_input_tokens?: number,
+ *   total_input_tokens?: number,
  *   cache_read_tokens?: number,
  * }}
  */
 export function buildRecordObservation(args) {
+  if (args.testSendFlag && args.detachFlag) {
+    throw new Error("Cannot combine --test-send with --detach");
+  }
   if (args.transcriptPath !== null) {
     throw new Error(
       "--transcript / positional path is not supported with --record",
@@ -1091,11 +1648,11 @@ export function buildRecordObservation(args) {
       `Invalid --model (must match /^[a-z0-9][a-z0-9._-]{0,62}[a-z0-9]$/): ${args.weatherParams.model}`,
     );
   }
-  if (args.gapRaw === null) {
+  if (args.weatherParams.gap === undefined) {
     throw new Error("--record requires --gap <0..3600>");
   }
   const gap_seconds = parseStrictIntArg(
-    args.gapRaw,
+    args.weatherParams.gap,
     "--gap",
     0,
     MAX_GAP_SECONDS,
@@ -1113,46 +1670,58 @@ export function buildRecordObservation(args) {
 
   const hasBool = args.hitFlag || args.missFlag;
   const hasTokens =
-    args.inputTokensRaw !== null || args.cacheReadTokensRaw !== null;
+    args.previousTotalInputTokensRaw !== null ||
+    args.totalInputTokensRaw !== null ||
+    args.cacheReadTokensRaw !== null;
 
   if (args.hitFlag && args.missFlag) {
     throw new Error("Cannot specify both --hit and --miss");
   }
   if (hasBool && hasTokens) {
     throw new Error(
-      "Cannot combine --hit/--miss with --input-tokens/--cache-read-tokens",
+      "Cannot combine --hit/--miss with --previous-total-input-tokens/--total-input-tokens/--cache-read-tokens",
     );
   }
   if (!hasBool && !hasTokens) {
     throw new Error(
-      "--record requires --hit, --miss, or both --input-tokens and --cache-read-tokens",
+      "--record requires --hit, --miss, or all of --previous-total-input-tokens, --total-input-tokens, and --cache-read-tokens",
     );
   }
 
   if (hasTokens) {
-    if (args.inputTokensRaw === null || args.cacheReadTokensRaw === null) {
+    if (
+      args.previousTotalInputTokensRaw === null ||
+      args.totalInputTokensRaw === null ||
+      args.cacheReadTokensRaw === null
+    ) {
       throw new Error(
-        "--input-tokens and --cache-read-tokens must both be provided",
+        "--previous-total-input-tokens, --total-input-tokens, and --cache-read-tokens must all be provided",
       );
     }
-    const input_tokens = parseStrictIntArg(
-      args.inputTokensRaw,
-      "--input-tokens",
-      0,
+    const previous_total_input_tokens = parseStrictIntArg(
+      args.previousTotalInputTokensRaw,
+      "--previous-total-input-tokens",
+      1,
+    );
+    const total_input_tokens = parseStrictIntArg(
+      args.totalInputTokensRaw,
+      "--total-input-tokens",
+      previous_total_input_tokens,
     );
     const cache_read_tokens = parseStrictIntArg(
       args.cacheReadTokensRaw,
       "--cache-read-tokens",
       0,
+      total_input_tokens,
     );
-    if (input_tokens + cache_read_tokens <= 0) {
-      throw new Error(
-        "Total tokens (--input-tokens + --cache-read-tokens) must be > 0",
-      );
-    }
+    const tokens = {
+      previous_total_input_tokens,
+      total_input_tokens,
+      cache_read_tokens,
+    };
     return route !== undefined
-      ? { model, route, gap_seconds, input_tokens, cache_read_tokens }
-      : { model, gap_seconds, input_tokens, cache_read_tokens };
+      ? { model, route, gap_seconds, ...tokens }
+      : { model, gap_seconds, ...tokens };
   }
 
   return route !== undefined
@@ -1184,8 +1753,10 @@ function runRecordDetach(observation, endpointUrl) {
     childArgs.push(observation.cache_hit ? "--hit" : "--miss");
   } else {
     childArgs.push(
-      "--input-tokens",
-      String(observation.input_tokens),
+      "--previous-total-input-tokens",
+      String(observation.previous_total_input_tokens),
+      "--total-input-tokens",
+      String(observation.total_input_tokens),
       "--cache-read-tokens",
       String(observation.cache_read_tokens),
     );
@@ -1202,11 +1773,17 @@ function runRecordDetach(observation, endpointUrl) {
 
 /**
  * Synchronously POSTs one observation via `--record` and returns the response JSON.
+ * With `testSend`, the server interprets the observation without recording it.
  * @param {string} endpointUrl
  * @param {ReturnType<typeof buildRecordObservation>} observation
+ * @param {boolean} testSend
  * @returns {Promise<Record<string, unknown>>}
  */
-export async function postRecordObservation(endpointUrl, observation) {
+export async function postRecordObservation(
+  endpointUrl,
+  observation,
+  testSend,
+) {
   const postUrl = `${endpointUrl}/api/v1/observations`;
   const response = await fetch(postUrl, {
     method: "POST",
@@ -1214,12 +1791,14 @@ export async function postRecordObservation(endpointUrl, observation) {
       "content-type": "application/json",
       accept: "application/json",
     },
-    body: JSON.stringify({ observation }),
+    body: JSON.stringify(
+      testSend ? { observation, dry_run: true } : { observation },
+    ),
     redirect: "error",
-    signal: AbortSignal.timeout(WEATHER_HTTP_TIMEOUT_MS),
+    signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
   });
   if (!response.ok) {
-    throw new Error(`POST ${postUrl} failed with HTTP ${response.status}`);
+    throw new Error(await describeFailedPost(postUrl, response));
   }
   const data = await response.json();
   if (!data || typeof data !== "object" || Array.isArray(data)) {
@@ -1229,13 +1808,55 @@ export async function postRecordObservation(endpointUrl, observation) {
 }
 
 /**
+ * Evaluates the unprocessed steps of each conversation in order.
+ * @param {Array<{ conversationId: string, transcriptPath: string }>} targets
+ * @param {{
+ *   cursorOf: (conversationId: string) => Cursor | null,
+ *   installedEpoch: number,
+ *   currentSettingsHash: string,
+ *   nowEpoch: number,
+ *   skipUnreadable: boolean,
+ * }} options `skipUnreadable` leaves out a conversation whose transcript cannot be read; otherwise
+ * the read error is thrown.
+ */
+function evaluateTargets(targets, options) {
+  const {
+    cursorOf,
+    installedEpoch,
+    currentSettingsHash,
+    nowEpoch,
+    skipUnreadable,
+  } = options;
+  const evaluated = [];
+  for (const { conversationId, transcriptPath } of targets) {
+    const cursor = cursorOf(conversationId);
+    let scan;
+    try {
+      scan = scanTranscript(transcriptPath, { cursor, nowEpoch });
+    } catch (err) {
+      if (skipUnreadable) {
+        continue;
+      }
+      throw err;
+    }
+    const { plan, evaluations } = evaluateTranscriptPairs(scan, {
+      cursor,
+      currentSettingsHash,
+      nowEpoch,
+      installedEpoch,
+    });
+    evaluated.push({ conversationId, plan, evaluations });
+  }
+  return evaluated;
+}
+
+/**
  * Default mode (when no mode flag is passed):
  * - Does not read stdin.
  * - Evaluates explicit transcript (fail-fast) or auto-discovered fresh transcripts (per-conversation error isolation).
- * - Sends observations in batches (max 64 per chunk) after releasing the state lock, committing reached cursors
- *   monotonically only after HTTP 2xx acceptance.
+ * - Holds the state lock from reading the cursors until the last POST result is saved (see `sendPlans`).
  * - Sends the final batch with `{ observations, query }` to receive `WeatherSnapshot` in the same response,
- *   or fetches `GET /api/v1/weather` when no observation snapshot was returned.
+ *   or fetches `GET /api/v1/weather` after releasing the lock when no observation snapshot was returned.
  * @param {{
  *   endpointUrl: string,
  *   transcriptPath: string | null,
@@ -1264,192 +1885,46 @@ export async function runDefaultMode(opts) {
     targets = discoverFreshTranscripts(nowMs);
   }
 
-  /** @type {Array<{
-   *   conversationId: string,
-   *   leadingCursor: ReturnType<typeof buildPlanChunks>["leadingCursor"],
-   *   chunks: ReturnType<typeof buildPlanChunks>["chunks"],
-   * }>} */
-  const conversationBatches = [];
-  const statePath = getStateFilePath();
-
   if (targets.length > 0) {
     const currentSettingsHash = computeLocalSettingsHash();
-    /** @type {Array<{ conversationId: string, scan: ReturnType<typeof scanTranscriptTail> }>} */
-    const scannedTargets = [];
-    for (const target of targets) {
-      try {
-        scannedTargets.push({
-          conversationId: target.conversationId,
-          scan: scanTranscriptTail(target.transcriptPath),
-        });
-      } catch (err) {
-        if (transcriptPath !== null) {
-          throw err;
-        }
-        // Isolate malformed or unreadable transcripts to that conversation during auto-discovery
-      }
+    const queried = await withSendSession(getStateFilePath(), (session) => {
+      const plans = evaluateTargets(targets, {
+        cursorOf: session.cursorOf,
+        installedEpoch: session.installedEpoch,
+        currentSettingsHash,
+        nowEpoch,
+        skipUnreadable: transcriptPath === null,
+      });
+      return sendPlans(session, endpointUrl, plans, validatedQuery);
+    });
+    if (queried !== null) {
+      return await readPostedSnapshot(queried, endpointUrl);
     }
-
-    if (scannedTargets.length > 0) {
-      const lockPath = `${statePath}.lock`;
-      const lockIdentity = acquireStateLock(lockPath);
-      try {
-        const { state } = readStateFile(statePath);
-        for (const item of scannedTargets) {
-          const cursor = state.conversations[item.conversationId] ?? null;
-          const result = evaluateTranscriptPairs(item.scan, {
-            cursor,
-            currentSettingsHash,
-            nowEpoch,
-          });
-          if (result.plan.length > 0) {
-            const { leadingCursor, chunks } = buildPlanChunks(result.plan);
-            conversationBatches.push({
-              conversationId: item.conversationId,
-              leadingCursor,
-              chunks,
-            });
-          }
-        }
-      } finally {
-        releaseStateLock(lockPath, lockIdentity);
-      }
-    }
-  }
-
-  let finalConvIdx = -1;
-  let finalChunkIdx = -1;
-  for (let cIdx = 0; cIdx < conversationBatches.length; cIdx += 1) {
-    const convBatch = conversationBatches[cIdx];
-    if (convBatch && convBatch.chunks.length > 0) {
-      finalConvIdx = cIdx;
-      finalChunkIdx = convBatch.chunks.length - 1;
-    }
-  }
-
-  /** @type {Map<string, ReturnType<typeof evaluateTranscriptPairs>["plan"][number]["cursor"]>} */
-  const reachedCursors = new Map();
-
-  if (finalConvIdx === -1) {
-    for (const convBatch of conversationBatches) {
-      if (convBatch.leadingCursor !== null) {
-        reachedCursors.set(convBatch.conversationId, convBatch.leadingCursor);
-      }
-    }
-    commitCursorsMonotonic(statePath, reachedCursors);
-    return await fetchWeatherSnapshot(endpointUrl, validatedQuery);
-  }
-
-  /** @type {Record<string, unknown> | null} */
-  let snapshot = null;
-  /** @type {unknown} */
-  let snapshotError = null;
-
-  try {
-    for (let cIdx = 0; cIdx < conversationBatches.length; cIdx += 1) {
-      const convBatch = conversationBatches[cIdx];
-      if (!convBatch) {
-        continue;
-      }
-      let reachedCursor = convBatch.leadingCursor;
-      for (let chIdx = 0; chIdx < convBatch.chunks.length; chIdx += 1) {
-        const chunk = convBatch.chunks[chIdx];
-        if (!chunk) {
-          continue;
-        }
-        if (cIdx === finalConvIdx && chIdx === finalChunkIdx) {
-          try {
-            snapshot = await postObservationsBatchAndFetchSnapshot(
-              endpointUrl,
-              chunk.observations,
-              validatedQuery,
-            );
-            reachedCursor = chunk.cursorAfterChunk;
-          } catch (err) {
-            snapshotError = err;
-            break;
-          }
-        } else {
-          const ok = await postObservationsBatchFailOpen(
-            endpointUrl,
-            chunk.observations,
-            WEATHER_HTTP_TIMEOUT_MS,
-          );
-          if (!ok) {
-            break;
-          }
-          reachedCursor = chunk.cursorAfterChunk;
-        }
-      }
-      if (reachedCursor !== null) {
-        reachedCursors.set(convBatch.conversationId, reachedCursor);
-      }
-    }
-  } finally {
-    commitCursorsMonotonic(statePath, reachedCursors);
-  }
-
-  if (snapshotError !== null) {
-    throw snapshotError;
-  }
-  if (snapshot !== null) {
-    return snapshot;
   }
   return await fetchWeatherSnapshot(endpointUrl, validatedQuery);
 }
 
 /**
- * Evaluates unprocessed pairs for a conversation under state lock, releases the lock,
- * sends accepted observations in batches (max 64) with 3s timeout, and monotonically persists
- * only the cursor reached through HTTP 2xx responses (stopping on first failure).
+ * Sends one conversation's unprocessed pairs while holding the state lock (see `sendPlans`),
+ * stopping at the first failed POST. Throws if that POST got HTTP 400.
  * @param {string} transcriptPath
  * @param {string} conversationId
  * @param {string} endpointUrl
  */
 export async function runSend(transcriptPath, conversationId, endpointUrl) {
-  const statePath = getStateFilePath();
-  const lockPath = `${statePath}.lock`;
-  const scan = scanTranscriptTail(transcriptPath);
   const currentSettingsHash = computeLocalSettingsHash();
-  const nowEpoch = Math.floor(Date.now() / 1000);
-
-  /** @type {ReturnType<typeof evaluateTranscriptPairs>["plan"]} */
-  let plan = [];
-
-  const lockIdentity = acquireStateLock(lockPath);
-  try {
-    const { state } = readStateFile(statePath);
-    const cursor = state.conversations[conversationId] ?? null;
-    const result = evaluateTranscriptPairs(scan, {
+  await withSendSession(getStateFilePath(), (session) => {
+    const nowEpoch = Math.floor(Date.now() / 1000);
+    const cursor = session.cursorOf(conversationId);
+    const scan = scanTranscript(transcriptPath, { cursor, nowEpoch });
+    const { plan } = evaluateTranscriptPairs(scan, {
       cursor,
       currentSettingsHash,
       nowEpoch,
+      installedEpoch: session.installedEpoch,
     });
-    plan = result.plan;
-  } finally {
-    releaseStateLock(lockPath, lockIdentity);
-  }
-
-  const { leadingCursor, chunks } = buildPlanChunks(plan);
-  let reachedCursor = leadingCursor;
-  for (const chunk of chunks) {
-    const ok = await postObservationsBatchFailOpen(
-      endpointUrl,
-      chunk.observations,
-      SEND_HTTP_TIMEOUT_MS,
-    );
-    if (!ok) {
-      break;
-    }
-    reachedCursor = chunk.cursorAfterChunk;
-  }
-
-  if (reachedCursor !== null) {
-    commitCursorsMonotonic(
-      statePath,
-      new Map([[conversationId, reachedCursor]]),
-    );
-  }
+    return sendPlans(session, endpointUrl, [{ conversationId, plan }], null);
+  });
 }
 
 /**
@@ -1536,15 +2011,27 @@ export async function runMain(argv = process.argv.slice(2)) {
   }
 
   const hasRecordFlags =
-    args.gapRaw !== null ||
     args.hitFlag ||
     args.missFlag ||
-    args.inputTokensRaw !== null ||
+    args.previousTotalInputTokensRaw !== null ||
+    args.totalInputTokensRaw !== null ||
     args.cacheReadTokensRaw !== null ||
-    args.detachFlag;
+    args.detachFlag ||
+    args.testSendFlag;
   if (hasRecordFlags && args.mode !== "record") {
     throw new Error(
-      "--gap, --hit, --miss, --input-tokens, --cache-read-tokens, and --detach are only supported with --record",
+      "--hit, --miss, --previous-total-input-tokens, --total-input-tokens, --cache-read-tokens, --detach, and --test-send are only supported with --record",
+    );
+  }
+
+  if (
+    args.weatherParams.gap !== undefined &&
+    args.mode !== "record" &&
+    args.mode !== "read-only" &&
+    args.mode !== "default"
+  ) {
+    throw new Error(
+      "--gap is only supported with --record, --read-only, or the default mode",
     );
   }
 
@@ -1555,8 +2042,25 @@ export async function runMain(argv = process.argv.slice(2)) {
       runRecordDetach(observation, endpointUrl);
       return;
     }
-    const data = await postRecordObservation(endpointUrl, observation);
+    const data = await postRecordObservation(
+      endpointUrl,
+      observation,
+      args.testSendFlag,
+    );
     process.stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+    return;
+  }
+
+  if (args.mode === "status") {
+    if (
+      args.transcriptPath !== null ||
+      args.conversationId !== null ||
+      args.url !== null ||
+      Object.keys(args.weatherParams).length > 0
+    ) {
+      throw new Error("--status does not accept other options");
+    }
+    runStatus();
     return;
   }
 
@@ -1575,7 +2079,20 @@ export async function runMain(argv = process.argv.slice(2)) {
   }
 
   if (args.mode === "dry-run") {
-    if (!args.transcriptPath) {
+    if (args.transcriptPath === null) {
+      if (
+        args.conversationId !== null ||
+        args.settingsHash !== null ||
+        Object.keys(args.weatherParams).length > 0
+      ) {
+        throw new Error(
+          "--dry-run without a transcript path accepts only --url and --now-epoch",
+        );
+      }
+      runPreview(args.url, args.nowEpoch);
+      return;
+    }
+    if (args.transcriptPath.length === 0) {
       throw new Error("--dry-run requires a transcript path");
     }
     runDryRun(
