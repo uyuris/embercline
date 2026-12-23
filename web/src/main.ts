@@ -48,8 +48,14 @@ const MAX_RETRY_AFTER_INTERVAL_MS = 3_600_000;
 const VISIBILITY_REFRESH_MIN_AGE_MS = 20_000;
 const MIN_MANUAL_LOADING_MS = 580;
 const UPDATED_FLASH_MS = 600;
+const COPY_RESULT_MS = { copied: 1_600, error: 3_000 } as const;
 
 type FetchTrigger = "initial" | "manual" | "auto";
+
+interface ActiveFetch {
+  readonly trigger: FetchTrigger;
+  readonly controller: AbortController;
+}
 
 interface FetchErrorState {
   readonly status: number | null;
@@ -110,10 +116,13 @@ function computeAutoRefreshIntervalMs(
   );
 }
 
-interface PopoverSelection {
+interface CellPosition {
   readonly model: string;
   readonly regionIdx: number;
   readonly cellIdx: number;
+}
+
+interface PopoverSelection extends CellPosition {
   readonly pinned: boolean;
 }
 
@@ -121,6 +130,7 @@ interface PopoverSelection {
 interface ModelSectionHandle {
   readonly sectionEl: HTMLElement;
   readonly samplesEl: HTMLElement;
+  readonly trackEls: readonly HTMLElement[];
   readonly cellEls: readonly (readonly HTMLDivElement[])[];
   data: ModelHeatmap;
   rovingRegionIdx: number;
@@ -310,15 +320,18 @@ class EmberclineHeatmapApp {
   private initialFetchError: FetchErrorState | null = null;
   private refreshError: FetchErrorState | null = null;
   private resolutionInvalid = false;
-  private fetchController: AbortController | null = null;
+  private activeFetch: ActiveFetch | null = null;
   private autoRefreshTimer: number | null = null;
   private autoRefreshIntervalMs = AUTO_REFRESH_INTERVAL_MS;
   private lastFetchAtMs: number | null = null;
-  private loadingHoldTimer: number | null = null;
+  private manualHoldTimer: number | null = null;
   private updatedFlashTimer: number | null = null;
   private copyState: "idle" | "copied" | "error" = "idle";
   private copyTimer: number | null = null;
+  private latestCopyId = 0;
   private popoverSelection: PopoverSelection | null = null;
+  /** The cell that was already pinned when the current press began; its click unpins it. */
+  private unpinReservation: CellPosition | null = null;
   private readonly modelSections = new Map<string, ModelSectionHandle>();
 
   private readonly root: HTMLElement;
@@ -371,10 +384,11 @@ class EmberclineHeatmapApp {
       this.resolution = resResult.value;
     } else {
       this.resolutionInvalid = true;
-      this.viewState = { kind: "error", detail: resResult.detail };
+      this.viewState = { kind: "error", detail: resResult.raw };
     }
 
     this.buildShell();
+    this.bindUnpinReservationLifecycle();
     this.bindGlobalDismiss();
     this.bindVisibilityLifecycle();
     this.renderLocaleTexts();
@@ -432,6 +446,9 @@ class EmberclineHeatmapApp {
     this.refreshBtn.className = "icon-btn";
     this.refreshBtn.appendChild(createRefreshIcon());
     this.refreshBtn.addEventListener("click", () => {
+      if (this.resolutionInvalid) {
+        this.applyResolution(this.resolution);
+      }
       void this.fetchWeather("manual");
     });
 
@@ -563,7 +580,6 @@ class EmberclineHeatmapApp {
     this.copyBtn = document.createElement("button");
     this.copyBtn.type = "button";
     this.copyBtn.className = "icon-btn copy-btn";
-    this.copyBtn.appendChild(createCopyIcon());
     this.copyBtn.addEventListener("click", () => {
       void this.copyOneLiner();
     });
@@ -627,6 +643,50 @@ class EmberclineHeatmapApp {
 
     appendNodes(shell, header, toolbar, main);
     this.root.replaceChildren(shell, this.popoverEl);
+  }
+
+  /** Runs in the capture phase, so a new press drops the old reservation before a track makes its own. */
+  private bindUnpinReservationLifecycle(): void {
+    const drop = (): void => {
+      this.unpinReservation = null;
+    };
+    document.addEventListener("pointerdown", drop, true);
+    document.addEventListener("pointercancel", drop, true);
+    document.addEventListener(
+      "pointerup",
+      (event) => {
+        // The click arrives after pointerup, so a release on the reserved cell keeps the reservation.
+        if (!this.isOnReservedPin(event)) {
+          drop();
+        }
+      },
+      true,
+    );
+  }
+
+  private isOnReservedPin(event: MouseEvent): boolean {
+    const reserved = this.unpinReservation;
+    if (
+      reserved === null ||
+      !this.isPinnedAt(reserved.model, reserved.regionIdx, reserved.cellIdx)
+    ) {
+      return false;
+    }
+    const handle = this.requireModelSection(reserved.model);
+    const track = handle.trackEls[reserved.regionIdx];
+    if (!track) {
+      throw new Error(`Missing heatmap track at ${reserved.regionIdx}`);
+    }
+    const rect = track.getBoundingClientRect();
+    const cellWidth = rect.width / handle.data.slotCount;
+    const left = rect.left + cellWidth * reserved.cellIdx;
+    // Browsers floor click coordinates to whole pixels, unlike those of pointerdown.
+    return (
+      event.clientX >= Math.floor(left) &&
+      event.clientX <= left + cellWidth &&
+      event.clientY >= Math.floor(rect.top) &&
+      event.clientY <= rect.bottom
+    );
   }
 
   private bindGlobalDismiss(): void {
@@ -703,16 +763,31 @@ class EmberclineHeatmapApp {
     }, this.autoRefreshIntervalMs);
   }
 
-  private clearLoadingHoldTimer(): void {
-    if (this.loadingHoldTimer !== null) {
-      window.clearTimeout(this.loadingHoldTimer);
-      this.loadingHoldTimer = null;
+  private isUserFetchActive(): boolean {
+    return this.activeFetch !== null && this.activeFetch.trigger !== "auto";
+  }
+
+  private renderRefreshButton(): void {
+    const loading = this.isUserFetchActive() || this.manualHoldTimer !== null;
+    this.refreshBtn.classList.toggle("is-loading", loading);
+    if (loading) {
+      this.refreshBtn.setAttribute("aria-busy", "true");
+    } else {
+      this.refreshBtn.removeAttribute("aria-busy");
     }
   }
 
-  private clearButtonLoading(): void {
-    this.refreshBtn.classList.remove("is-loading");
-    this.refreshBtn.removeAttribute("aria-busy");
+  private restartManualHold(trigger: "initial" | "manual"): void {
+    if (this.manualHoldTimer !== null) {
+      window.clearTimeout(this.manualHoldTimer);
+      this.manualHoldTimer = null;
+    }
+    if (trigger === "manual") {
+      this.manualHoldTimer = window.setTimeout(() => {
+        this.manualHoldTimer = null;
+        this.renderRefreshButton();
+      }, MIN_MANUAL_LOADING_MS);
+    }
   }
 
   private triggerUpdatedFlash(): void {
@@ -752,9 +827,7 @@ class EmberclineHeatmapApp {
     if (this.resolution === next && this.viewState.kind !== "error") {
       return;
     }
-    this.resolution = next;
-    this.resolutionInvalid = false;
-    this.syncQueryParam("res", String(next));
+    this.applyResolution(next);
     this.clearModelsStack();
     this.renderResolutionControls();
     if (this.lastSnapshot !== null) {
@@ -763,6 +836,12 @@ class EmberclineHeatmapApp {
       return;
     }
     void this.fetchWeather("initial");
+  }
+
+  private applyResolution(next: ResolutionMinutes): void {
+    this.resolution = next;
+    this.resolutionInvalid = false;
+    this.syncQueryParam("res", String(next));
   }
 
   private renderLocaleTexts(): void {
@@ -785,10 +864,7 @@ class EmberclineHeatmapApp {
 
     this.legendNoDataLabelEl.textContent = msg.legendNoData;
     this.cliHeadingEl.textContent = msg.cliHeading;
-    this.copyBtn.setAttribute(
-      "aria-label",
-      this.copyState === "copied" ? msg.copiedAria : msg.copyAria,
-    );
+    this.renderCopyState();
 
     this.popoverHitLabelEl.textContent = msg.popoverHitRate;
     this.popoverSamplesLabelEl.textContent = msg.popoverSamples;
@@ -857,7 +933,7 @@ class EmberclineHeatmapApp {
       label.textContent =
         this.initialFetchError !== null
           ? msg.formatInitialError(this.initialFetchError.status)
-          : `${msg.errorLabel}: ${this.viewState.detail}`;
+          : `${msg.errorLabel}: ${msg.formatInvalidResolution(this.viewState.detail)}`;
       panel.appendChild(label);
       this.modelsStackEl.appendChild(panel);
       return;
@@ -1013,10 +1089,12 @@ class EmberclineHeatmapApp {
     grid.setAttribute("role", "grid");
     grid.setAttribute("aria-label", model.model);
 
+    const trackEls: HTMLElement[] = [];
     const cellEls: HTMLDivElement[][] = [];
     const handle: ModelSectionHandle = {
       sectionEl: section,
       samplesEl,
+      trackEls,
       cellEls,
       data: model,
       rovingRegionIdx: 0,
@@ -1115,11 +1193,10 @@ class EmberclineHeatmapApp {
         track.appendChild(cellEl);
       });
 
+      trackEls.push(track);
       cellEls.push(rowCells);
 
       let scrubPointerId: number | null = null;
-      // A press on the pinned cell unpins it on click, which follows the focus of the same press.
-      let unpinOnClick = false;
       let lastScrubIdx = -1;
 
       track.addEventListener("pointerdown", (event) => {
@@ -1131,10 +1208,16 @@ class EmberclineHeatmapApp {
           event.clientX,
           model.slotCount,
         );
-        unpinOnClick = this.isPinnedAt(model.model, regionIdx, idx);
         scrubPointerId = event.pointerId;
         lastScrubIdx = idx;
-        if (!unpinOnClick) {
+        if (this.isPinnedAt(model.model, regionIdx, idx)) {
+          // The unpin waits for the click, which follows the focus of the same press.
+          this.unpinReservation = {
+            model: model.model,
+            regionIdx,
+            cellIdx: idx,
+          };
+        } else {
           setRovingCell(handle, regionIdx, idx);
           this.togglePin(model.model, regionIdx, idx);
         }
@@ -1153,7 +1236,7 @@ class EmberclineHeatmapApp {
         );
         if (scrubPointerId === event.pointerId) {
           if (idx !== lastScrubIdx) {
-            unpinOnClick = false;
+            this.unpinReservation = null;
             lastScrubIdx = idx;
             setRovingCell(handle, regionIdx, idx);
             this.showPopover(model.model, regionIdx, idx, true);
@@ -1183,16 +1266,13 @@ class EmberclineHeatmapApp {
       };
 
       track.addEventListener("pointerup", finishScrub);
-      track.addEventListener("pointercancel", (event) => {
-        unpinOnClick = false;
-        finishScrub(event);
-      });
-      track.addEventListener("click", () => {
-        if (unpinOnClick && this.popoverSelection !== null) {
-          const { model, regionIdx, cellIdx } = this.popoverSelection;
-          this.togglePin(model, regionIdx, cellIdx);
+      track.addEventListener("pointercancel", finishScrub);
+      track.addEventListener("click", (event) => {
+        const unpins = this.isOnReservedPin(event);
+        this.unpinReservation = null;
+        if (unpins) {
+          this.hidePopover();
         }
-        unpinOnClick = false;
       });
       track.addEventListener("pointerleave", () => {
         if (
@@ -1347,25 +1427,24 @@ class EmberclineHeatmapApp {
   private hidePopover(): void {
     this.selectedCellEl()?.classList.remove("is-selected");
     this.popoverSelection = null;
+    this.unpinReservation = null;
     this.popoverEl.hidden = true;
   }
 
   private async fetchWeather(trigger: FetchTrigger): Promise<void> {
-    if (this.fetchController !== null) {
-      this.fetchController.abort();
+    if (trigger === "auto" && this.isUserFetchActive()) {
+      this.scheduleAutoRefresh();
+      return;
     }
+    this.activeFetch?.controller.abort();
     const controller = new AbortController();
-    this.fetchController = controller;
-    const startedAt = Date.now();
-    this.lastFetchAtMs = startedAt;
+    this.activeFetch = { trigger, controller };
+    this.lastFetchAtMs = Date.now();
     this.scheduleAutoRefresh();
-
-    const showButtonLoading = trigger === "manual" || trigger === "initial";
-    if (showButtonLoading) {
-      this.clearLoadingHoldTimer();
-      this.refreshBtn.classList.add("is-loading");
-      this.refreshBtn.setAttribute("aria-busy", "true");
+    if (trigger !== "auto") {
+      this.restartManualHold(trigger);
     }
+    this.renderRefreshButton();
 
     if (this.lastSnapshot === null) {
       this.initialFetchError = null;
@@ -1422,48 +1501,54 @@ class EmberclineHeatmapApp {
         this.positionPopover();
       }
     } finally {
-      if (this.fetchController === controller) {
-        this.fetchController = null;
-        if (trigger === "manual") {
-          const remaining = MIN_MANUAL_LOADING_MS - (Date.now() - startedAt);
-          if (remaining > 0) {
-            this.loadingHoldTimer = window.setTimeout(() => {
-              this.loadingHoldTimer = null;
-              this.clearButtonLoading();
-            }, remaining);
-          } else {
-            this.clearButtonLoading();
-          }
-        } else if (showButtonLoading) {
-          this.clearButtonLoading();
-        }
+      if (this.activeFetch?.controller === controller) {
+        this.activeFetch = null;
+        this.renderRefreshButton();
       }
     }
   }
 
-  private async copyOneLiner(): Promise<void> {
+  private renderCopyState(): void {
     const msg = MESSAGES[this.locale];
+    const copied = this.copyState === "copied";
+    this.copyBtn.classList.toggle("is-copied", copied);
+    this.copyBtn.setAttribute(
+      "aria-label",
+      copied ? msg.copiedAria : msg.copyAria,
+    );
+    this.copyBtn.replaceChildren(copied ? createCheckIcon() : createCopyIcon());
+    this.copyFeedbackEl.textContent =
+      this.copyState === "error" ? msg.copyFailedLabel : "";
+  }
+
+  private setCopyState(next: "idle" | "copied" | "error"): void {
     if (this.copyTimer !== null) {
       window.clearTimeout(this.copyTimer);
       this.copyTimer = null;
     }
+    this.copyState = next;
+    this.renderCopyState();
+    if (next !== "idle") {
+      this.copyTimer = window.setTimeout(() => {
+        this.setCopyState("idle");
+      }, COPY_RESULT_MS[next]);
+    }
+  }
 
+  private async copyOneLiner(): Promise<void> {
+    this.latestCopyId += 1;
+    const copyId = this.latestCopyId;
+    this.setCopyState("idle");
+
+    let result: "copied" | "error";
     try {
       await navigator.clipboard.writeText(buildOneLiner());
-      this.copyState = "copied";
-      this.copyBtn.classList.add("is-copied");
-      this.copyBtn.setAttribute("aria-label", msg.copiedAria);
-      this.copyBtn.replaceChildren(createCheckIcon());
-      this.copyFeedbackEl.textContent = "";
-      this.copyTimer = window.setTimeout(() => {
-        this.copyState = "idle";
-        this.copyBtn.classList.remove("is-copied");
-        this.copyBtn.setAttribute("aria-label", MESSAGES[this.locale].copyAria);
-        this.copyBtn.replaceChildren(createCopyIcon());
-      }, 1600);
+      result = "copied";
     } catch {
-      this.copyState = "error";
-      this.copyFeedbackEl.textContent = msg.copyFailedLabel;
+      result = "error";
+    }
+    if (copyId === this.latestCopyId) {
+      this.setCopyState(result);
     }
   }
 }

@@ -39,7 +39,7 @@ export interface HeatmapSummary {
 }
 
 export type ResolutionParseResult =
-  { ok: true; value: ResolutionMinutes } | { ok: false; detail: string };
+  { ok: true; value: ResolutionMinutes } | { ok: false; raw: string };
 
 interface SlotAccumulator {
   hits: number;
@@ -58,17 +58,10 @@ export function resolveInitialResolution(
   if (raw === null) {
     return { ok: true, value: DEFAULT_RESOLUTION };
   }
-  const parsed = Number(raw);
-  if (
-    !Number.isInteger(parsed) ||
-    !ALLOWED_RESOLUTIONS.includes(parsed as ResolutionMinutes)
-  ) {
-    return {
-      ok: false,
-      detail: `Invalid query parameter "res=${raw}" (expected one of ${ALLOWED_RESOLUTIONS.join(", ")})`,
-    };
-  }
-  return { ok: true, value: parsed as ResolutionMinutes };
+  const value = /^\d+$/.test(raw)
+    ? ALLOWED_RESOLUTIONS.find((allowed) => allowed === Number(raw))
+    : undefined;
+  return value === undefined ? { ok: false, raw } : { ok: true, value };
 }
 
 function createEmptyAccumulators(slotCount: number): SlotAccumulator[] {

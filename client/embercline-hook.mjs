@@ -24,6 +24,7 @@ import {
   computeLocalSettingsHash,
   evaluateTranscriptPairs,
   isLowercaseUuid,
+  isProcessedResponse,
   MAX_FUTURE_SKEW_SECONDS,
   MAX_GAP_SECONDS,
   normalizeBaseModel,
@@ -1438,8 +1439,8 @@ function countExcluded(excludedSteps, reason) {
 
 /**
  * Counts sent, pending, and excluded steps in the transcripts the default mode would scan.
- * Steps up to the cursor are re-evaluated from the transcript, limited to the last 60 minutes;
- * steps after it get the same evaluation as the next send.
+ * Processed steps are re-evaluated from the transcript, limited to the last 60 minutes; the
+ * others get the same evaluation as the next send.
  * @param {State} state
  * @param {number} nowMs
  */
@@ -1473,8 +1474,8 @@ function summarizeRecentTranscripts(state, nowMs) {
       const processed = evaluateTranscriptPairs(
         {
           ...scan,
-          responses: scan.responses.filter(
-            (r) => r.step_index <= cursor.last_step_index,
+          responses: scan.responses.filter((r) =>
+            isProcessedResponse(r, cursor, scan.regenerated),
           ),
         },
         {
@@ -1507,15 +1508,17 @@ function summarizeRecentTranscripts(state, nowMs) {
       nowEpoch,
       installedEpoch: state.installed_epoch,
     });
-    for (const [i, step] of upcoming.plan.entries()) {
-      const reason = upcoming.evaluations[i]?.reason ?? null;
-      if (reason === null) {
+    for (const step of upcoming.plan) {
+      if (step.observation !== null) {
         pendingObservations += 1;
         oldestPendingEpoch = Math.min(
           oldestPendingEpoch ?? step.cursor.last_epoch,
           step.cursor.last_epoch,
         );
-      } else {
+      }
+    }
+    for (const { reason } of upcoming.evaluations) {
+      if (reason !== null) {
         countExcluded(excludedSteps, reason);
       }
     }

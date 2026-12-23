@@ -534,14 +534,64 @@ function parseTranscriptRow(line) {
 }
 
 /**
+ * @typedef {{
+ *   last_step_index: number,
+ *   last_epoch: number,
+ *   last_model: string,
+ *   last_total_tokens: number,
+ * }} CursorPosition
+ */
+
+/**
+ * Checks whether the transcript was truncated or regenerated since the cursor was saved: its last
+ * response is at an earlier step than the cursor's, or the responses go back to the cursor's step
+ * without containing the response the cursor recorded.
+ * @param {Array<Omit<TranscriptResponse, "follows_skipped_row">>} responses in file order, up to the last one
+ * @param {CursorPosition} cursor
+ * @returns {boolean}
+ */
+function isRegenerated(responses, cursor) {
+  const last = responses.at(-1);
+  if (last === undefined) {
+    return false;
+  }
+  return (
+    last.step_index < cursor.last_step_index ||
+    (responses.some((r) => r.step_index <= cursor.last_step_index) &&
+      !responses.some(
+        (r) =>
+          r.step_index === cursor.last_step_index &&
+          r.epoch === cursor.last_epoch &&
+          r.model === cursor.last_model &&
+          r.total_tokens === cursor.last_total_tokens,
+      ))
+  );
+}
+
+/**
+ * Checks whether a response was already processed when the cursor was saved. Step numbers of a
+ * regenerated transcript are not comparable with the cursor's, so its responses are told apart by time.
+ * @param {Pick<TranscriptResponse, "step_index" | "epoch">} response
+ * @param {CursorPosition} cursor
+ * @param {boolean} regenerated `regenerated` of the scan
+ * @returns {boolean}
+ */
+export function isProcessedResponse(response, cursor, regenerated) {
+  return regenerated
+    ? response.epoch <= cursor.last_epoch
+    : response.step_index <= cursor.last_step_index;
+}
+
+/**
  * Reads `transcript.jsonl` backwards from its end in SCAN_CHUNK_BYTES (64 KiB) steps.
  * Stops at the cursor's response, at a response older than 60 minutes, or at the start of the
  * file, so the amount read follows what was written since then, up to `maxScanBytes`.
+ * A transcript regenerated since the cursor was saved is read past the cursor's step.
  * Ignores a partially read leading row and the unterminated trailing row.
  *
  * @param {string} transcriptPath
  * @param {{
- *   cursor: { last_step_index: number } | null,
+ *   cursor: CursorPosition | null,
  *   nowEpoch: number,
  *   coverWindow?: boolean,
  *   maxScanBytes?: number,
@@ -552,7 +602,8 @@ function parseTranscriptRow(line) {
  *   skippedRows: number,
  *   bytesRead: number,
  *   truncated: boolean,
- * }}
+ *   regenerated: boolean,
+ * }} `regenerated`: the transcript no longer continues from the cursor (see `isRegenerated`).
  */
 export function scanTranscript(transcriptPath, options) {
   const {
@@ -562,18 +613,12 @@ export function scanTranscript(transcriptPath, options) {
     maxScanBytes = MAX_SCAN_BYTES,
   } = options;
 
-  /** @param {TranscriptEvent} event */
-  const endsScan = (event) =>
-    event.kind === "response" &&
-    (nowEpoch - event.response.epoch > MAX_GAP_SECONDS ||
-      (!coverWindow &&
-        cursor !== null &&
-        event.response.step_index <= cursor.last_step_index));
-
   /** @type {TranscriptEvent[][]} */
   const blocks = [];
   let bytesRead = 0;
   let position = 0;
+  let reachedCursor = false;
+  let regenerated = false;
 
   const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0);
   const fd = openSync(transcriptPath, openFlags);
@@ -625,7 +670,26 @@ export function scanTranscript(transcriptPath, options) {
         }
       }
       blocks.push(events);
-      done = events.some(endsScan);
+      const read = events.flatMap((e) =>
+        e.kind === "response" ? [e.response] : [],
+      );
+      if (
+        cursor !== null &&
+        !reachedCursor &&
+        read.some((r) => r.step_index <= cursor.last_step_index)
+      ) {
+        reachedCursor = true;
+        regenerated = isRegenerated(
+          blocks
+            .toReversed()
+            .flat()
+            .flatMap((e) => (e.kind === "response" ? [e.response] : [])),
+          cursor,
+        );
+      }
+      done =
+        (reachedCursor && !regenerated && !coverWindow) ||
+        read.some((r) => nowEpoch - r.epoch > MAX_GAP_SECONDS);
     }
   } finally {
     closeSync(fd);
@@ -654,6 +718,7 @@ export function scanTranscript(transcriptPath, options) {
     skippedRows,
     bytesRead,
     truncated: position > 0,
+    regenerated,
   };
 }
 
@@ -683,7 +748,10 @@ export function observationAgeSeconds(responseEpoch, nowEpoch) {
 }
 
 /**
- * Evaluates all unprocessed PLANNER_RESPONSE pairs after `cursor.last_step_index`.
+ * Evaluates all unprocessed PLANNER_RESPONSE pairs (see `isProcessedResponse`).
+ * In a regenerated transcript, the processed responses that remain are only the predecessors of
+ * later ones: they are not evaluated, and `plan` has them without an observation so that the
+ * cursor moves onto the regenerated transcript even when nothing new follows.
  * Applies the self-inflicted cache-miss exclusions, gap bounds (0..3600), and model format validation.
  * Excludes a pair as `discontinuous` when the response right before it could not be confirmed: a row
  * between them was skipped, or the scan reached neither the cursor's response nor, without a
@@ -693,7 +761,7 @@ export function observationAgeSeconds(responseEpoch, nowEpoch) {
  * still paired with the response right before it.
  * Never includes prompt text, file paths, conversation IDs, user IDs, or settings hashes in observations.
  *
- * @param {Pick<ReturnType<typeof scanTranscript>, "responses" | "settingsChangeSteps" | "truncated">} scan
+ * @param {Pick<ReturnType<typeof scanTranscript>, "responses" | "settingsChangeSteps" | "truncated" | "regenerated">} scan
  * @param {{
  *   cursor: {
  *     last_step_index: number,
@@ -769,7 +837,7 @@ export function evaluateTranscriptPairs(scan, options) {
   }
 
   let prev =
-    cursor !== null
+    cursor !== null && !scan.regenerated
       ? {
           step_index: cursor.last_step_index,
           epoch: cursor.last_epoch,
@@ -786,7 +854,26 @@ export function evaluateTranscriptPairs(scan, options) {
   const plan = [];
 
   for (const curr of scan.responses) {
-    if (cursor !== null && curr.step_index <= cursor.last_step_index) {
+    if (
+      cursor !== null &&
+      isProcessedResponse(curr, cursor, scan.regenerated)
+    ) {
+      if (scan.regenerated) {
+        plan.push({
+          step_index: curr.step_index,
+          cursor: {
+            last_step_index: curr.step_index,
+            last_epoch: curr.epoch,
+            last_model: curr.model,
+            last_total_tokens: curr.total_tokens,
+            // Kept so that a settings change is still noticed at the next new response
+            last_settings_hash: cursor.last_settings_hash,
+            updated_epoch: nowEpoch,
+          },
+          observation: null,
+        });
+        prev = curr;
+      }
       prevConfirmed = true;
       continue;
     }

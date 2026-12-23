@@ -194,6 +194,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       ],
       settingsChangeSteps: [5],
       truncated: false,
+      regenerated: false,
     };
 
     const result = evaluateTranscriptPairs(scan, {
@@ -261,7 +262,12 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       cursor: Parameters<typeof evaluateTranscriptPairs>[1]["cursor"],
     ) =>
       evaluateTranscriptPairs(
-        { responses, settingsChangeSteps: [], truncated: false },
+        {
+          responses,
+          settingsChangeSteps: [],
+          truncated: false,
+          regenerated: false,
+        },
         {
           cursor,
           currentSettingsHash: settingsHashA,
@@ -356,6 +362,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
         ],
         settingsChangeSteps: [],
         truncated: false,
+        regenerated: false,
       },
       {
         cursor: {
@@ -382,6 +389,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
         ],
         settingsChangeSteps: [],
         truncated: false,
+        regenerated: false,
       },
       {
         cursor: gapBoundaryOver.nextCursor,
@@ -408,6 +416,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       ],
       settingsChangeSteps: [],
       truncated: false,
+      regenerated: false,
     };
     const hashChanged = evaluateTranscriptPairs(nextScan, {
       cursor: {
@@ -477,6 +486,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       ],
       settingsChangeSteps: [],
       truncated: false,
+      regenerated: false,
     };
     const freshnessResult = evaluateTranscriptPairs(freshnessScan, {
       cursor: null,
@@ -889,6 +899,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       ],
       settingsChangeSteps: [],
       truncated: false,
+      regenerated: false,
     };
     const earlierExtracted = evaluateTranscriptPairs(earlierScan, {
       cursor: null,
@@ -909,6 +920,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       ],
       settingsChangeSteps: [],
       truncated: false,
+      regenerated: false,
     };
     const recentExtractedPart1 = evaluateTranscriptPairs(recentScanPart1, {
       cursor: null,
@@ -925,6 +937,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       ],
       settingsChangeSteps: [],
       truncated: false,
+      regenerated: false,
     };
     const recentExtractedPart2 = evaluateTranscriptPairs(recentScanPart2, {
       cursor: recentExtractedPart1.nextCursor,
@@ -4603,7 +4616,12 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
         );
 
         // The amount read depends on what was written since the cursor, not on the file length
-        const cursor = { last_step_index: 2 };
+        const cursor = {
+          last_step_index: 2,
+          last_epoch: nowSec - 990,
+          last_model: "gpt-5-high",
+          last_total_tokens: 1000,
+        };
         const scanOptions = { cursor, nowEpoch: nowSec };
         const bytesReadAfter = (historyBytes: number) => {
           writeConv(0, filler(historyBytes) + head + turn);
@@ -4629,10 +4647,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
           },
           {
             cursor: {
-              last_step_index: 2,
-              last_epoch: nowSec - 990,
-              last_model: "gpt-5-high",
-              last_total_tokens: 1000,
+              ...cursor,
               last_settings_hash: "h",
               updated_epoch: nowSec,
             },
@@ -4652,6 +4667,30 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
           ],
         );
         assert.deepEqual(await runDefault(), [10, 300, 5]);
+
+        // A truncated or regenerated transcript: only responses newer than the cursor are sent, once
+        const kept3 = head + row(3, 980);
+        for (const [text, sent, step] of [
+          [kept3, [], 3], // nothing new: the cursor moves back to the last response
+          [kept3 + row(4, 600), [380], 4],
+          [kept3 + row(4, 500), [480], 4], // same step, newer time
+          [kept3 + row(4, 500, { input_tokens: 300 }), [], 4], // same step and time
+          [kept3 + row(4, 490) + row(5, 480), [490, 10], 5], // grown past the cursor
+        ] as Array<[string, number[], number]>) {
+          writeFileSync(longPath, text, "utf8");
+          const status = JSON.parse(
+            (await runMainInProcess(["--status"], { envOverrides: longEnv }))
+              .stdout,
+          ).recent;
+          assert.equal(status.pending_observations, sent.length);
+          assert.deepEqual(await runDefault(), sent);
+          assert.equal(
+            Object.values(readState(longState).conversations)[0]
+              ?.last_step_index,
+            step,
+          );
+          assert.deepEqual(await runDefault(), []);
+        }
 
         const broken =
           row(1, 100) +

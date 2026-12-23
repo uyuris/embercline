@@ -1,4 +1,9 @@
-import type { CoarseRegion, Locale, ResolutionMinutes } from "./types";
+import {
+  ALLOWED_RESOLUTIONS,
+  type CoarseRegion,
+  type Locale,
+  type ResolutionMinutes,
+} from "./types";
 
 export interface Messages {
   readonly premiseText: string;
@@ -20,6 +25,7 @@ export interface Messages {
   readonly errorLabel: string;
   readonly loadingLabel: string;
   readonly emptyLabel: string;
+  readonly formatInvalidResolution: (raw: string) => string;
   readonly formatInitialError: (status: number | null) => string;
   readonly formatRefreshError: (status: number | null) => string;
   readonly formatResolution: (minutes: ResolutionMinutes) => string;
@@ -50,6 +56,9 @@ const EN_MESSAGES: Messages = {
   errorLabel: "Fetch failed",
   loadingLabel: "Loading",
   emptyLabel: "No observations",
+  formatInvalidResolution(raw: string): string {
+    return `Invalid query parameter "res=${raw}" (expected one of ${ALLOWED_RESOLUTIONS.join(", ")})`;
+  },
   formatInitialError(status: number | null): string {
     return status === null
       ? "Failed to load data"
@@ -96,6 +105,9 @@ const JA_MESSAGES: Messages = {
   errorLabel: "取得失敗",
   loadingLabel: "取得中",
   emptyLabel: "観測データなし",
+  formatInvalidResolution(raw: string): string {
+    return `クエリパラメータ "res=${raw}" は無効です (指定可能な値: ${ALLOWED_RESOLUTIONS.join(", ")})`;
+  },
   formatInitialError(status: number | null): string {
     return status === null
       ? "データの取得に失敗しました"

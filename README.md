@@ -31,7 +31,7 @@ Web view: [https://embercline.uyuris.dev](https://embercline.uyuris.dev)
 **Clone a release tag and inspect first:**
 
 ```sh
-git clone --branch v0.1.3 --depth 1 https://github.com/uyuris/embercline.git
+git clone --branch v0.1.4 --depth 1 https://github.com/uyuris/embercline.git
 cd embercline
 sh client/install.sh --url "https://embercline.uyuris.dev"
 ```
@@ -516,7 +516,7 @@ This repository is a one-way public source mirror.
 **リリースタグを取得・確認してから導入:**
 
 ```sh
-git clone --branch v0.1.3 --depth 1 https://github.com/uyuris/embercline.git
+git clone --branch v0.1.4 --depth 1 https://github.com/uyuris/embercline.git
 cd embercline
 sh client/install.sh --url "https://embercline.uyuris.dev"
 ```

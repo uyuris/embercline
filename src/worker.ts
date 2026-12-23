@@ -93,6 +93,22 @@ function withReadCors(response: Response): Response {
   });
 }
 
+function isReadMethod(method: string): boolean {
+  return method === "GET" || method === "HEAD";
+}
+
+/** The single exit of every /api/ response: HEAD keeps status and headers, and drops the body. */
+function finalizeApiResponse(request: Request, response: Response): Response {
+  if (request.method !== "HEAD") {
+    return response;
+  }
+  return new Response(null, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+}
+
 function buildOptionsResponse(): Response {
   return withSecurityHeaders(
     new Response(null, {
@@ -474,141 +490,146 @@ export function createWorkerHandler(options?: WorkerHandlerOptions) {
   const getCache = options?.getCache ?? getDefaultEdgeCache;
   const rateLimiter = options?.rateLimiter ?? defaultRateLimiter;
 
+  async function route(
+    request: Request,
+    env: Env,
+    ctx?: ExecutionContext,
+  ): Promise<Response> {
+    try {
+      const url = new URL(request.url);
+
+      if (url.pathname === "/api/v1/health") {
+        if (request.method === "OPTIONS") {
+          return buildOptionsResponse();
+        }
+        if (!isReadMethod(request.method)) {
+          return withReadCors(
+            jsonError(
+              405,
+              "method_not_allowed",
+              "GET is required for /api/v1/health",
+            ),
+          );
+        }
+        return withReadCors(Response.json({ ok: true, service: "embercline" }));
+      }
+
+      if (url.pathname === "/api/v1/observations") {
+        if (request.method === "OPTIONS") {
+          return buildOptionsResponse();
+        }
+        if (request.method !== "POST") {
+          return withReadCors(
+            jsonError(
+              405,
+              "method_not_allowed",
+              "POST is required for /api/v1/observations",
+            ),
+          );
+        }
+        try {
+          return withSecurityHeaders(
+            await handlePostObservation(
+              request,
+              callerRegionOf(request),
+              env,
+              now(),
+              getCache(),
+              rateLimiter,
+              ctx,
+            ),
+          );
+        } catch (err) {
+          if (
+            err instanceof ValidationError ||
+            err instanceof InvalidClientIpError
+          ) {
+            return withSecurityHeaders(invalidObservationsResponse(err));
+          }
+          throw err;
+        }
+      }
+
+      if (url.pathname === "/api/v1/weather") {
+        if (request.method === "OPTIONS") {
+          return buildOptionsResponse();
+        }
+        if (!isReadMethod(request.method)) {
+          return withReadCors(
+            jsonError(
+              405,
+              "method_not_allowed",
+              "GET is required for /api/v1/weather",
+            ),
+          );
+        }
+        try {
+          return withReadCors(
+            await handleGetWeather(
+              request,
+              url,
+              callerRegionOf(request),
+              env,
+              now(),
+              getCache(),
+              rateLimiter,
+              ctx,
+            ),
+          );
+        } catch (err) {
+          if (
+            err instanceof ValidationError ||
+            err instanceof InvalidClientIpError
+          ) {
+            return withReadCors(jsonError(err.status, err.code, err.message));
+          }
+          throw err;
+        }
+      }
+
+      if (url.pathname.startsWith("/api/v1/")) {
+        return withReadCors(
+          jsonError(404, "not_found", "Unknown API endpoint"),
+        );
+      }
+
+      if (url.pathname.startsWith("/api/")) {
+        return withSecurityHeaders(
+          jsonError(404, "not_found", "Unknown API endpoint"),
+        );
+      }
+
+      if (env.ASSETS) {
+        return env.ASSETS.fetch(request);
+      }
+
+      return withSecurityHeaders(jsonError(404, "not_found", "Not Found"));
+    } catch {
+      let isPostObservations = false;
+      try {
+        isPostObservations =
+          request.method === "POST" &&
+          new URL(request.url).pathname === "/api/v1/observations";
+      } catch {
+        // ignore invalid URL
+      }
+      const errRes = jsonError(500, "internal_error", "Internal server error");
+      return isPostObservations
+        ? withSecurityHeaders(errRes)
+        : withReadCors(errRes);
+    }
+  }
+
   return {
     async fetch(
       request: Request,
       env: Env,
       ctx?: ExecutionContext,
     ): Promise<Response> {
-      try {
-        const url = new URL(request.url);
-
-        if (url.pathname === "/api/v1/health") {
-          if (request.method === "OPTIONS") {
-            return buildOptionsResponse();
-          }
-          if (request.method !== "GET") {
-            return withReadCors(
-              jsonError(
-                405,
-                "method_not_allowed",
-                "GET is required for /api/v1/health",
-              ),
-            );
-          }
-          return withReadCors(
-            Response.json({ ok: true, service: "embercline" }),
-          );
-        }
-
-        if (url.pathname === "/api/v1/observations") {
-          if (request.method === "OPTIONS") {
-            return buildOptionsResponse();
-          }
-          if (request.method !== "POST") {
-            return withReadCors(
-              jsonError(
-                405,
-                "method_not_allowed",
-                "POST is required for /api/v1/observations",
-              ),
-            );
-          }
-          try {
-            return withSecurityHeaders(
-              await handlePostObservation(
-                request,
-                callerRegionOf(request),
-                env,
-                now(),
-                getCache(),
-                rateLimiter,
-                ctx,
-              ),
-            );
-          } catch (err) {
-            if (
-              err instanceof ValidationError ||
-              err instanceof InvalidClientIpError
-            ) {
-              return withSecurityHeaders(invalidObservationsResponse(err));
-            }
-            throw err;
-          }
-        }
-
-        if (url.pathname === "/api/v1/weather") {
-          if (request.method === "OPTIONS") {
-            return buildOptionsResponse();
-          }
-          if (request.method !== "GET") {
-            return withReadCors(
-              jsonError(
-                405,
-                "method_not_allowed",
-                "GET is required for /api/v1/weather",
-              ),
-            );
-          }
-          try {
-            return withReadCors(
-              await handleGetWeather(
-                request,
-                url,
-                callerRegionOf(request),
-                env,
-                now(),
-                getCache(),
-                rateLimiter,
-                ctx,
-              ),
-            );
-          } catch (err) {
-            if (
-              err instanceof ValidationError ||
-              err instanceof InvalidClientIpError
-            ) {
-              return withReadCors(jsonError(err.status, err.code, err.message));
-            }
-            throw err;
-          }
-        }
-
-        if (url.pathname.startsWith("/api/v1/")) {
-          return withReadCors(
-            jsonError(404, "not_found", "Unknown API endpoint"),
-          );
-        }
-
-        if (url.pathname.startsWith("/api/")) {
-          return withSecurityHeaders(
-            jsonError(404, "not_found", "Unknown API endpoint"),
-          );
-        }
-
-        if (env.ASSETS) {
-          return env.ASSETS.fetch(request);
-        }
-
-        return withSecurityHeaders(jsonError(404, "not_found", "Not Found"));
-      } catch {
-        let isPostObservations = false;
-        try {
-          isPostObservations =
-            request.method === "POST" &&
-            new URL(request.url).pathname === "/api/v1/observations";
-        } catch {
-          // ignore invalid URL
-        }
-        const errRes = jsonError(
-          500,
-          "internal_error",
-          "Internal server error",
-        );
-        return isPostObservations
-          ? withSecurityHeaders(errRes)
-          : withReadCors(errRes);
-      }
+      const response = await route(request, env, ctx);
+      return new URL(request.url).pathname.startsWith("/api/")
+        ? finalizeApiResponse(request, response)
+        : response;
     },
   };
 }
