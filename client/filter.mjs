@@ -14,14 +14,28 @@ export const SCAN_CHUNK_BYTES = 64 * 1024;
 export const MAX_SCAN_BYTES = 8 * 1024 * 1024;
 export const MAX_GAP_SECONDS = 3600;
 export const MAX_FUTURE_SKEW_SECONDS = 300;
+/**
+ * Smallest total input of the previous turn that is measured. The last block of about 2,048 tokens
+ * is recomputed on every turn, so up to 2 x 2,050 tokens a warm cache cannot serve more than half.
+ */
+export const MIN_PREVIOUS_TOTAL_INPUT_TOKENS = 4101;
 export const ROUTE_AGY_CLI = "agy-cli";
 
+const AGY_CLI_SETTINGS_PATH = ".gemini/antigravity-cli/settings.json";
+
 export const SETTINGS_RELATIVE_PATHS = [
-  ".gemini/antigravity-cli/settings.json",
+  AGY_CLI_SETTINGS_PATH,
   ".gemini/config/config.json",
   ".gemini/config/hooks.json",
   ".gemini/config/mcp_config.json",
 ];
+
+/** Top-level keys of the agy CLI settings whose changes keep the prompt cache. */
+const CACHE_NEUTRAL_SETTINGS_KEYS = new Set([
+  "showFeedbackSurvey",
+  "title",
+  "trustedWorkspaces",
+]);
 
 export const EFFORT_SUFFIX_RE = /-(minimal|low|medium|high|xhigh)$/;
 export const BASE_MODEL_RE = /^[a-z0-9][a-z0-9._-]{0,62}[a-z0-9]$/;
@@ -256,8 +270,66 @@ export function classifyReadRatioBand(cacheReadTokens, previousTotalTokens) {
 }
 
 /**
+ * Serializes a parsed JSON value without whitespace, with the keys of every object
+ * in UTF-16 code unit order.
+ * @param {unknown} value
+ * @returns {string}
+ */
+function canonicalJson(value) {
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalJson).join(",")}]`;
+  }
+  if (value !== null && typeof value === "object") {
+    return canonicalObject(value, Object.keys(value));
+  }
+  return JSON.stringify(value);
+}
+
+/**
+ * @param {object} object
+ * @param {string[]} keys
+ * @returns {string}
+ */
+function canonicalObject(object, keys) {
+  const record = /** @type {Record<string, unknown>} */ (object);
+  const members = keys
+    .sort()
+    .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`);
+  return `{${members.join(",")}}`;
+}
+
+/**
+ * Canonical form of the agy CLI settings without the cache-neutral top-level keys.
+ * Returns null unless the bytes are valid UTF-8 JSON (a BOM is not JSON) with an
+ * object at the top level.
+ * @param {Buffer} content
+ * @returns {string | null}
+ */
+function canonicalAgyCliSettings(content) {
+  /** @type {unknown} */
+  let parsed;
+  try {
+    parsed = JSON.parse(
+      new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+        content,
+      ),
+    );
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  return canonicalObject(
+    parsed,
+    Object.keys(parsed).filter((key) => !CACHE_NEUTRAL_SETTINGS_KEYS.has(key)),
+  );
+}
+
+/**
  * Computes a deterministic local-only SHA-256 digest of the 4 agy settings files.
- * Framing: :present:<len>\n<bytes>\n / :absent\n / :unreadable\n.
+ * Framing: :json:<len>\n<canonical>\n for agy CLI settings holding a JSON object,
+ * otherwise :present:<len>\n<bytes>\n / :absent\n / :unreadable\n.
  * The digest itself must never be transmitted externally.
  * @param {{ override?: string | null, homeDir?: string | null }} [options]
  * @returns {string}
@@ -280,11 +352,10 @@ export function computeLocalSettingsHash(options = {}) {
   }
   for (const rel of SETTINGS_RELATIVE_PATHS) {
     const abs = path.join(home, rel);
+    /** @type {Buffer} */
+    let content;
     try {
-      const content = readFileSync(abs);
-      hash.update(`${rel}:present:${content.length}\n`);
-      hash.update(content);
-      hash.update("\n");
+      content = readFileSync(abs);
     } catch (err) {
       if (
         err &&
@@ -296,6 +367,18 @@ export function computeLocalSettingsHash(options = {}) {
       } else {
         hash.update(`${rel}:unreadable\n`);
       }
+      continue;
+    }
+    const canonical =
+      rel === AGY_CLI_SETTINGS_PATH ? canonicalAgyCliSettings(content) : null;
+    if (canonical === null) {
+      hash.update(`${rel}:present:${content.length}\n`);
+      hash.update(content);
+      hash.update("\n");
+    } else {
+      hash.update(
+        `${rel}:json:${Buffer.byteLength(canonical, "utf8")}\n${canonical}\n`,
+      );
     }
   }
   return hash.digest("hex");
@@ -748,6 +831,33 @@ export function observationAgeSeconds(responseEpoch, nowEpoch) {
 }
 
 /**
+ * Compares a turn with the one right before it in the same conversation.
+ * @param {{ epoch: number, model: string, total_tokens: number }} prev
+ * @param {{ epoch: number, model: string, total_tokens: number }} curr
+ * @param {boolean} settingsChanged whether the user changed settings between the two turns
+ * @returns {string | null} why the pair cannot be measured, or null if it can
+ */
+export function findPairExclusion(prev, curr, settingsChanged) {
+  if (prev.model !== curr.model) {
+    return "model_mismatch";
+  }
+  if (settingsChanged) {
+    return "user_settings_change";
+  }
+  if (curr.total_tokens < prev.total_tokens || curr.total_tokens <= 0) {
+    return "input_tokens_decreased";
+  }
+  if (prev.total_tokens < MIN_PREVIOUS_TOTAL_INPUT_TOKENS) {
+    return "input_too_short";
+  }
+  const gap = curr.epoch - prev.epoch;
+  if (!Number.isInteger(gap) || gap < 0 || gap > MAX_GAP_SECONDS) {
+    return "gap_out_of_range";
+  }
+  return null;
+}
+
+/**
  * Evaluates all unprocessed PLANNER_RESPONSE pairs (see `isProcessedResponse`).
  * In a regenerated transcript, the processed responses that remain are only the predecessors of
  * later ones: they are not evaluated, and `plan` has them without an observation so that the
@@ -756,6 +866,8 @@ export function observationAgeSeconds(responseEpoch, nowEpoch) {
  * Excludes a pair as `discontinuous` when the response right before it could not be confirmed: a row
  * between them was skipped, or the scan reached neither the cursor's response nor, without a
  * cursor, the start of the file.
+ * Excludes a pair as `input_too_short` when the previous total input is below
+ * MIN_PREVIOUS_TOTAL_INPUT_TOKENS, whether it was a hit or a miss.
  * Excludes every unprocessed pair when the settings hash differs from the cursor's.
  * Excludes responses from before `installedEpoch` as `before_install`; the first one after it is
  * still paired with the response right before it.
@@ -894,44 +1006,33 @@ export function evaluateTranscriptPairs(scan, options) {
       reason = "future_observation";
     } else if (prev === null || !prevConfirmed || curr.follows_skipped_row) {
       reason = "discontinuous";
-    } else if (prev.model !== curr.model) {
-      reason = "model_mismatch";
-    } else if (
-      hasSettingsChangeBetween(
-        scan.settingsChangeSteps,
-        prev.step_index,
-        curr.step_index,
-      )
-    ) {
-      reason = "user_settings_change";
-    } else if (
-      curr.total_tokens < prev.total_tokens ||
-      curr.total_tokens <= 0
-    ) {
-      reason = "input_tokens_decreased";
     } else {
-      const gap = curr.epoch - prev.epoch;
-      if (!Number.isInteger(gap) || gap < 0 || gap > MAX_GAP_SECONDS) {
-        reason = "gap_out_of_range";
-      } else {
-        const baseModel = normalizeBaseModel(curr.model);
-        if (baseModel === null) {
-          reason = "unsupported_model";
-        } else {
-          accepted = true;
-          observation = {
-            model: baseModel,
-            route: ROUTE_AGY_CLI,
-            gap_seconds: gap,
-            age_seconds: observationAgeSeconds(curr.epoch, nowEpoch),
-            cache_hit: 2 * curr.cache_read_tokens > prev.total_tokens,
-            read_ratio_band: classifyReadRatioBand(
-              curr.cache_read_tokens,
-              prev.total_tokens,
-            ),
-          };
-          observations.push(observation);
-        }
+      reason = findPairExclusion(
+        prev,
+        curr,
+        hasSettingsChangeBetween(
+          scan.settingsChangeSteps,
+          prev.step_index,
+          curr.step_index,
+        ),
+      );
+      const baseModel = normalizeBaseModel(curr.model);
+      if (reason === null && baseModel === null) {
+        reason = "unsupported_model";
+      } else if (reason === null) {
+        accepted = true;
+        observation = {
+          model: baseModel,
+          route: ROUTE_AGY_CLI,
+          gap_seconds: curr.epoch - prev.epoch,
+          age_seconds: observationAgeSeconds(curr.epoch, nowEpoch),
+          cache_hit: 2 * curr.cache_read_tokens > prev.total_tokens,
+          read_ratio_band: classifyReadRatioBand(
+            curr.cache_read_tokens,
+            prev.total_tokens,
+          ),
+        };
+        observations.push(observation);
       }
     }
 

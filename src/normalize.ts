@@ -15,6 +15,11 @@ const UNSIGNED_INT_RE = /^\d+$/;
 
 export const DEFAULT_ROUTE = "custom";
 export const MAX_BATCH_OBSERVATIONS = 64;
+/**
+ * Smallest `previous_total_input_tokens` accepted. The last block of about 2,048 tokens is
+ * recomputed on every turn, so up to 2 x 2,050 tokens a warm cache cannot serve more than half.
+ */
+export const MIN_PREVIOUS_TOTAL_INPUT_TOKENS = 4101;
 
 const ALLOWED_POST_BODY_KEYS: ReadonlySet<string> = new Set([
   "observation",
@@ -333,8 +338,8 @@ function normalizeObservation(
           );
     const previousTotal = checkTokens(
       "previous_total_input_tokens",
-      1,
-      "must be a positive integer",
+      MIN_PREVIOUS_TOTAL_INPUT_TOKENS,
+      `must be an integer greater than or equal to ${MIN_PREVIOUS_TOTAL_INPUT_TOKENS}`,
     );
     const total = checkTokens(
       "total_input_tokens",

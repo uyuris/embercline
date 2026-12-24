@@ -24,7 +24,7 @@ export interface Messages {
   readonly popoverNoData: string;
   readonly errorLabel: string;
   readonly loadingLabel: string;
-  readonly emptyLabel: string;
+  readonly unobservedGridAria: string;
   readonly formatInvalidResolution: (raw: string) => string;
   readonly formatInitialError: (status: number | null) => string;
   readonly formatRefreshError: (status: number | null) => string;
@@ -55,7 +55,7 @@ const EN_MESSAGES: Messages = {
   popoverNoData: "No data",
   errorLabel: "Fetch failed",
   loadingLabel: "Loading",
-  emptyLabel: "No observations",
+  unobservedGridAria: "Hit rate: No data",
   formatInvalidResolution(raw: string): string {
     return `Invalid query parameter "res=${raw}" (expected one of ${ALLOWED_RESOLUTIONS.join(", ")})`;
   },
@@ -104,7 +104,7 @@ const JA_MESSAGES: Messages = {
   popoverNoData: "未観測",
   errorLabel: "取得失敗",
   loadingLabel: "取得中",
-  emptyLabel: "観測データなし",
+  unobservedGridAria: "実測ヒット率: 未観測",
   formatInvalidResolution(raw: string): string {
     return `クエリパラメータ "res=${raw}" は無効です (指定可能な値: ${ALLOWED_RESOLUTIONS.join(", ")})`;
   },

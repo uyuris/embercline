@@ -427,6 +427,14 @@ export function recordRingObservation(
   return slotIndex;
 }
 
+function trendDeltaOf(acc: BucketAccumulator): number | null {
+  return acc.earlierTotal > 0 && acc.recentTotal > 0
+    ? round4(
+        acc.recentHits / acc.recentTotal - acc.earlierHits / acc.earlierTotal,
+      )
+    : null;
+}
+
 export function buildWeatherSnapshot(
   slots: ReadonlyArray<RingSlot | null>,
   query: WeatherQuery,
@@ -462,12 +470,7 @@ export function buildWeatherSnapshot(
       model: string;
       region: CoarseRegion;
       route: string;
-      hits: number;
       totalSamples: number;
-      earlierHits: number;
-      earlierTotal: number;
-      recentHits: number;
-      recentTotal: number;
       buckets: Map<number, BucketAccumulator>;
     }
   >();
@@ -528,25 +531,12 @@ export function buildWeatherSnapshot(
           model,
           region,
           route,
-          hits: 0,
           totalSamples: 0,
-          earlierHits: 0,
-          earlierTotal: 0,
-          recentHits: 0,
-          recentTotal: 0,
           buckets: new Map(),
         };
         seriesMap.set(seriesKey, entry);
       }
-      entry.hits += hits;
       entry.totalSamples += total;
-      if (isRecentHalf) {
-        entry.recentHits += hits;
-        entry.recentTotal += total;
-      } else {
-        entry.earlierHits += hits;
-        entry.earlierTotal += total;
-      }
 
       let acc = entry.buckets.get(bucketIndex);
       if (!acc) {
@@ -598,19 +588,9 @@ export function buildWeatherSnapshot(
     });
 
   let totalSamples = 0;
-  let overallHits = 0;
-  let overallEarlierHits = 0;
-  let overallEarlierTotal = 0;
-  let overallRecentHits = 0;
-  let overallRecentTotal = 0;
 
   const series: WeatherSeries[] = sortedEntries.map((entry) => {
     totalSamples += entry.totalSamples;
-    overallHits += entry.hits;
-    overallEarlierHits += entry.earlierHits;
-    overallEarlierTotal += entry.earlierTotal;
-    overallRecentHits += entry.recentHits;
-    overallRecentTotal += entry.recentTotal;
 
     const bucketIndices = Array.from(entry.buckets.keys()).sort(
       (a, b) => a - b,
@@ -618,13 +598,6 @@ export function buildWeatherSnapshot(
     const buckets: WeatherBucket[] = bucketIndices.map((idx) => {
       const acc = entry.buckets.get(idx) as BucketAccumulator;
       const [gapMinSeconds, gapMaxSeconds] = gapBucketSeconds(idx, resolution);
-      const trendDelta =
-        acc.earlierTotal > 0 && acc.recentTotal > 0
-          ? round4(
-              acc.recentHits / acc.recentTotal -
-                acc.earlierHits / acc.earlierTotal,
-            )
-          : null;
       return {
         gap_min_seconds: gapMinSeconds,
         gap_max_seconds: gapMaxSeconds,
@@ -635,7 +608,7 @@ export function buildWeatherSnapshot(
         recent_hits: acc.recentHits,
         recent_total: acc.recentTotal,
         hit_rate: round4(acc.hits / acc.total),
-        trend_delta: trendDelta,
+        trend_delta: trendDeltaOf(acc),
       };
     });
     return {
@@ -647,15 +620,29 @@ export function buildWeatherSnapshot(
     };
   });
 
-  const overallHitRate =
-    totalSamples > 0 ? round4(overallHits / totalSamples) : null;
-  const overallTrendDelta =
-    overallEarlierTotal > 0 && overallRecentTotal > 0
-      ? round4(
-          overallRecentHits / overallRecentTotal -
-            overallEarlierHits / overallEarlierTotal,
-        )
-      : null;
+  let gapHitRate: number | null = null;
+  let gapTrendDelta: number | null = null;
+  if (targetBucketIndex !== null && totalSamples > 0) {
+    const selected: BucketAccumulator = {
+      hits: 0,
+      total: 0,
+      earlierHits: 0,
+      earlierTotal: 0,
+      recentHits: 0,
+      recentTotal: 0,
+    };
+    for (const entry of sortedEntries) {
+      const acc = entry.buckets.get(targetBucketIndex) as BucketAccumulator;
+      selected.hits += acc.hits;
+      selected.total += acc.total;
+      selected.earlierHits += acc.earlierHits;
+      selected.earlierTotal += acc.earlierTotal;
+      selected.recentHits += acc.recentHits;
+      selected.recentTotal += acc.recentTotal;
+    }
+    gapHitRate = round4(selected.hits / selected.total);
+    gapTrendDelta = trendDeltaOf(selected);
+  }
 
   return {
     generated_at: new Date(nowMs).toISOString(),
@@ -683,8 +670,8 @@ export function buildWeatherSnapshot(
     ),
     total_samples: totalSamples,
     evicted_samples: evictedSamples,
-    overall_hit_rate: overallHitRate,
-    overall_trend_delta: overallTrendDelta,
+    gap_hit_rate: gapHitRate,
+    gap_trend_delta: gapTrendDelta,
     series,
   };
 }

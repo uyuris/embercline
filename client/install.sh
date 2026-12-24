@@ -13,8 +13,9 @@ Usage:
   curl -fsSL "<EMBERCLINE_URL>/install.sh" | sh -s -- --url "<EMBERCLINE_URL>" [--no-hook]
 
 What it does:
-  Registers an agy Stop hook that sends prompt-cache observations to
-  <EMBERCLINE_URL> after each turn ends (skipped with --no-hook).
+  Registers an agy Stop hook that sends unsent prompt-cache observations from
+  the last 60 minutes to <EMBERCLINE_URL> after each turn ends (not
+  registered with --no-hook).
   Fields sent: model, route, gap_seconds, age_seconds, cache_hit, read_ratio_band.
   Not sent: prompt text, file paths, conversation IDs.
   Check delivery: node ~/.local/share/embercline/embercline-hook.mjs --status
@@ -28,20 +29,22 @@ Check the data before sending any:
 
 Options:
   --url <url>   Server base URL (or set EMBERCLINE_URL)
-  --no-hook     Install scripts, config.json, and state.json only; do not modify hooks.json or send automatically
-  --uninstall   Remove installed scripts, config, state, last --record result, and hooks.embercline (does not require --url)
+  --no-hook     Install scripts, config.json, and state.json without the Stop hook; if hooks.embercline is already registered,
+                remove only that entry. Run again without --no-hook to resume automatic sending
+  --uninstall   Remove installed scripts, config, state, last --record result, --record conversations, and hooks.embercline (does not require --url)
   -h, --help    Show this help and exit 0
 
 Paths:
   1. ~/.local/share/embercline/{filter.mjs,embercline-hook.mjs,install.sh}  (EMBERCLINE_INSTALL_DIR)
   2. ~/.config/embercline/config.json                                       (EMBERCLINE_CONFIG_FILE)
-  3. ~/.gemini/config/hooks.json                                            (AGY_HOOKS_FILE, skipped with --no-hook)
+  3. ~/.gemini/config/hooks.json                                            (AGY_HOOKS_FILE, hooks.embercline is removed with --no-hook)
   4. ~/.local/state/embercline/state.json                                   (EMBERCLINE_STATE_FILE, kept if valid)
   5. ~/.local/state/embercline/record-status.json                           (same directory as state.json, written by --record, kept if valid)
+  6. ~/.local/state/embercline/record-conversations.json                    (same directory as state.json, written by --record --conversation)
 
 Uninstall:
   sh ~/.local/share/embercline/install.sh --uninstall
-  (or remove the 5 paths and hooks.embercline in hooks.json manually)
+  (or remove the 6 paths and hooks.embercline in hooks.json manually)
 
 Environment overrides:
   EMBERCLINE_URL, EMBERCLINE_INSTALL_DIR, EMBERCLINE_CONFIG_FILE,
@@ -116,36 +119,23 @@ require_absolute_overrides() {
   require_absolute_path AGY_HOOKS_FILE "${AGY_HOOKS_FILE:-}"
 }
 
-if [ "$UNINSTALL" -eq 1 ]; then
-  if [ "$INSTALLED_COPY" -eq 1 ] && [ -z "${EMBERCLINE_INSTALL_DIR:-}" ]; then
-    EMBERCLINE_INSTALL_DIR="$(script_dir)"
+# Removes only hooks.embercline and prints "removed"; prints nothing when it is not registered.
+# $1 is shown when the hooks file cannot be used.
+remove_hook() {
+  if [ ! -e "$HOOKS_FILE" ]; then
+    return
   fi
-  if [ -z "${EMBERCLINE_INSTALL_DIR:-}" ] || [ -z "${EMBERCLINE_CONFIG_FILE:-}" ] || [ -z "${EMBERCLINE_STATE_FILE:-}" ] || [ -z "${AGY_HOOKS_FILE:-}" ]; then
-    if [ -z "${HOME:-}" ]; then
-      echo "embercline-install: HOME is not set" >&2
-      exit 1
-    fi
+  if ! command -v node >/dev/null 2>&1; then
+    echo "embercline-install: node is required to remove hooks.embercline from $HOOKS_FILE" >&2
+    exit 1
   fi
-
-  INSTALL_DIR="${EMBERCLINE_INSTALL_DIR:-$HOME/.local/share/embercline}"
-  CONFIG_FILE="${EMBERCLINE_CONFIG_FILE:-$HOME/.config/embercline/config.json}"
-  STATE_FILE="${EMBERCLINE_STATE_FILE:-$HOME/.local/state/embercline/state.json}"
-  HOOKS_FILE="${AGY_HOOKS_FILE:-$HOME/.gemini/config/hooks.json}"
-  require_absolute_overrides
-
-  # Done first so that an invalid hooks file stops the uninstall before anything is removed.
-  if [ -e "$HOOKS_FILE" ]; then
-    if ! command -v node >/dev/null 2>&1; then
-      echo "embercline-install: node is required to remove hooks.embercline from $HOOKS_FILE" >&2
-      exit 1
-    fi
-    EMBERCLINE_HOOKS_FILE="$HOOKS_FILE" node -e '
+  EMBERCLINE_HOOKS_FILE="$HOOKS_FILE" EMBERCLINE_REMOVE_FAILURE="$1" node -e '
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const hooksFile = process.env.EMBERCLINE_HOOKS_FILE;
 function fail(problem) {
   process.stderr.write(`embercline-install: ${problem}: ${hooksFile}\n`);
-  process.stderr.write("embercline-install: nothing was removed; fix the file and run the uninstall again\n");
+  process.stderr.write(`embercline-install: ${process.env.EMBERCLINE_REMOVE_FAILURE}\n`);
   process.exit(1);
 }
 let raw;
@@ -185,8 +175,29 @@ try {
   }
   throw err;
 }
+process.stdout.write("removed\n");
 '
+}
+
+if [ "$UNINSTALL" -eq 1 ]; then
+  if [ "$INSTALLED_COPY" -eq 1 ] && [ -z "${EMBERCLINE_INSTALL_DIR:-}" ]; then
+    EMBERCLINE_INSTALL_DIR="$(script_dir)"
   fi
+  if [ -z "${EMBERCLINE_INSTALL_DIR:-}" ] || [ -z "${EMBERCLINE_CONFIG_FILE:-}" ] || [ -z "${EMBERCLINE_STATE_FILE:-}" ] || [ -z "${AGY_HOOKS_FILE:-}" ]; then
+    if [ -z "${HOME:-}" ]; then
+      echo "embercline-install: HOME is not set" >&2
+      exit 1
+    fi
+  fi
+
+  INSTALL_DIR="${EMBERCLINE_INSTALL_DIR:-$HOME/.local/share/embercline}"
+  CONFIG_FILE="${EMBERCLINE_CONFIG_FILE:-$HOME/.config/embercline/config.json}"
+  STATE_FILE="${EMBERCLINE_STATE_FILE:-$HOME/.local/state/embercline/state.json}"
+  HOOKS_FILE="${AGY_HOOKS_FILE:-$HOME/.gemini/config/hooks.json}"
+  require_absolute_overrides
+
+  # Done first so that an invalid hooks file stops the uninstall before anything is removed.
+  remove_hook "nothing was removed; fix the file and run the uninstall again" >/dev/null
 
   # Interrupted runs leave temporary files named <file>.<PID>.<16 hex digits>.tmp.
   # Left unquoted below so that only this part is a pattern; the paths stay literal.
@@ -202,9 +213,13 @@ try {
   STATE_DIR="$(dirname -- "$STATE_FILE")"
   STATE_TMP="${STATE_DIR%/}/.${STATE_FILE##*/}"
   RECORD_STATUS_FILE="${STATE_DIR%/}/record-status.json"
+  RECORD_CONVERSATIONS_FILE="${STATE_DIR%/}/record-conversations.json"
+  RECORD_CONVERSATIONS_TMP="${STATE_DIR%/}/.record-conversations.json"
   rm -f "$STATE_FILE" "$STATE_TMP."$TMP_SUFFIX \
     "${STATE_FILE}.lock" "$STATE_TMP.lock."$TMP_SUFFIX
   rm -f "$RECORD_STATUS_FILE" "${STATE_DIR%/}/.record-status.json."$TMP_SUFFIX
+  rm -f "$RECORD_CONVERSATIONS_FILE" "$RECORD_CONVERSATIONS_TMP."$TMP_SUFFIX \
+    "$RECORD_CONVERSATIONS_FILE.lock" "$RECORD_CONVERSATIONS_TMP.lock."$TMP_SUFFIX
   rmdir "$STATE_DIR" 2>/dev/null || true
 
   # Removed last so that a failure above leaves the local uninstaller in place.
@@ -216,6 +231,7 @@ try {
   echo "embercline-install: removed config $CONFIG_FILE"
   echo "embercline-install: removed state $STATE_FILE"
   echo "embercline-install: removed last --record result $RECORD_STATUS_FILE (if present)"
+  echo "embercline-install: removed --record conversations $RECORD_CONVERSATIONS_FILE (if present)"
   echo "embercline-install: removed hooks.embercline from $HOOKS_FILE (if present)"
   exit 0
 fi
@@ -275,7 +291,6 @@ EMBERCLINE_CHK_INSTALL_DIR="$INSTALL_DIR" \
 EMBERCLINE_CHK_CONFIG_FILE="$CONFIG_FILE" \
 EMBERCLINE_CHK_STATE_FILE="$STATE_FILE" \
 EMBERCLINE_CHK_HOOKS_FILE="$HOOKS_FILE" \
-EMBERCLINE_NO_HOOK="$NO_HOOK" \
 node -e '
 const major = Number(process.versions.node.split(".")[0]);
 if (major < 22) {
@@ -344,7 +359,7 @@ const installerUrl = rawBase
 const endpointUrl = u.toString().replace(/\/+$/, "");
 const fs = require("node:fs");
 const hooksFile = process.env.EMBERCLINE_CHK_HOOKS_FILE;
-if (process.env.EMBERCLINE_NO_HOOK !== "1" && fs.existsSync(hooksFile)) {
+if (fs.existsSync(hooksFile)) {
   let problem = null;
   try {
     const raw = fs.readFileSync(hooksFile, "utf8");
@@ -617,6 +632,10 @@ main();
 $PREPARED
 EOF
 
+if [ "$NO_HOOK" -eq 1 ]; then
+  HOOK_RESULT="$(remove_hook "the Stop hook was not removed; fix the file and run the install again")"
+fi
+
 echo "embercline-install: installed to $INSTALL_DIR"
 echo "embercline-install: configured endpoint in $CONFIG_FILE"
 if [ "$STATE_RESULT" = "recreated" ]; then
@@ -626,7 +645,11 @@ if [ -n "$REMOVED_RECORD_STATUS" ]; then
   printf '%s\n' "embercline-install: removed $REMOVED_RECORD_STATUS because its contents were not valid"
 fi
 if [ "$NO_HOOK" -eq 1 ]; then
-  echo "embercline-install: skipped Stop hook registration (--no-hook)"
+  if [ "$HOOK_RESULT" = "removed" ]; then
+    printf '%s\n' "embercline-install: removed Stop hook from $HOOKS_FILE (--no-hook)"
+  else
+    echo "embercline-install: skipped Stop hook registration (--no-hook)"
+  fi
   echo "embercline-install: observations are not sent automatically without the Stop hook"
   printf '%s\n' "embercline-install: to print the observations that would be sent, without sending them: $PREVIEW_CMD"
   printf '%s\n' "embercline-install: to register the Stop hook and start sending: $REGISTER_CMD"
@@ -634,7 +657,7 @@ if [ "$NO_HOOK" -eq 1 ]; then
   printf '%s\n' "embercline-install: to uninstall: $UNINSTALL_CMD"
 else
   echo "embercline-install: registered Stop hook in $HOOKS_FILE"
-  printf '%s\n' "embercline-install: after each agy turn ends, the Stop hook sends prompt-cache observations to $ENDPOINT_URL"
+  printf '%s\n' "embercline-install: after each agy turn ends, the Stop hook sends unsent prompt-cache observations from the last 60 minutes to $ENDPOINT_URL"
   echo "embercline-install: fields sent: model, route, gap_seconds, age_seconds, cache_hit, read_ratio_band (the server derives one of 4 regions from the connection and keeps data for 60 minutes)"
   echo "embercline-install: prompt text, file paths, and conversation IDs are not sent"
   printf '%s\n' "embercline-install: to stop sending and uninstall: $UNINSTALL_CMD"

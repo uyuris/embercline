@@ -85,8 +85,10 @@ export interface WeatherSnapshot {
   total_samples: number;
   /** Observations of this window removed by the cardinality limits, regardless of filters. */
   evicted_samples: number;
-  overall_hit_rate: number | null;
-  overall_trend_delta: number | null;
+  /** Hit rate of the elapsed-time bucket selected by `gap_seconds`; null without `gap_seconds` or without samples. */
+  gap_hit_rate: number | null;
+  /** Recent-half minus earlier-half hit rate of that bucket; null also when either half has no samples. */
+  gap_trend_delta: number | null;
   series: WeatherSeries[];
 }
 

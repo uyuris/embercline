@@ -1,3 +1,4 @@
+import packageJson from "../package.json" with { type: "json" };
 import {
   checkEdgeCircuitBreaker,
   getDefaultEdgeCache,
@@ -34,6 +35,8 @@ import type {
 } from "./types.ts";
 
 const GLOBAL_DO_NAME = "global";
+/** Names the version of the client files that this deployment serves. */
+export const CLIENT_VERSION_HEADER = "X-Embercline-Client-Version";
 export const MAX_POST_BODY_BYTES = 16384;
 export const WEATHER_EDGE_CACHE_TTL_SECONDS = 20;
 export const RING_EDGE_CACHE_URL =
@@ -80,9 +83,12 @@ function withSecurityHeaders(response: Response): Response {
 function withReadCors(response: Response): Response {
   const headers = new Headers(response.headers);
   headers.set("Access-Control-Allow-Origin", "*");
-  if (headers.has("Retry-After")) {
-    headers.set("Access-Control-Expose-Headers", "Retry-After");
-  }
+  headers.set(
+    "Access-Control-Expose-Headers",
+    headers.has("Retry-After")
+      ? `Retry-After, ${CLIENT_VERSION_HEADER}`
+      : CLIENT_VERSION_HEADER,
+  );
   for (const [key, value] of SECURITY_HEADERS) {
     headers.set(key, value);
   }
@@ -97,15 +103,17 @@ function isReadMethod(method: string): boolean {
   return method === "GET" || method === "HEAD";
 }
 
-/** The single exit of every /api/ response: HEAD keeps status and headers, and drops the body. */
+/**
+ * The single exit of every /api/ response: adds the client version. HEAD keeps status and
+ * headers, and drops the body.
+ */
 function finalizeApiResponse(request: Request, response: Response): Response {
-  if (request.method !== "HEAD") {
-    return response;
-  }
-  return new Response(null, {
+  const headers = new Headers(response.headers);
+  headers.set(CLIENT_VERSION_HEADER, packageJson.version);
+  return new Response(request.method === "HEAD" ? null : response.body, {
     status: response.status,
     statusText: response.statusText,
-    headers: response.headers,
+    headers,
   });
 }
 

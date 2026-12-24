@@ -117,7 +117,7 @@ function computeAutoRefreshIntervalMs(
 }
 
 interface CellPosition {
-  readonly model: string;
+  readonly model: string | null;
   readonly regionIdx: number;
   readonly cellIdx: number;
 }
@@ -126,10 +126,11 @@ interface PopoverSelection extends CellPosition {
   readonly pinned: boolean;
 }
 
-/** One rendered model. The elements outlive a snapshot; `data` is always the latest one. */
+/** One rendered heatmap. The elements outlive a snapshot; `data` is always the latest one. */
 interface ModelSectionHandle {
   readonly sectionEl: HTMLElement;
-  readonly samplesEl: HTMLElement;
+  /** `null` without a model name, which has no heading row. */
+  readonly samplesEl: HTMLElement | null;
   readonly trackEls: readonly HTMLElement[];
   readonly cellEls: readonly (readonly HTMLDivElement[])[];
   data: ModelHeatmap;
@@ -269,13 +270,6 @@ function createCheckIcon(): SVGSVGElement {
   ]);
 }
 
-function createEmptyIcon(): SVGSVGElement {
-  return createSvg("0 0 24 24", "icon-state", [
-    { tag: "circle", attrs: { cx: "12", cy: "12", r: "9" } },
-    { tag: "path", attrs: { d: "M12 7v5l3 2" } },
-  ]);
-}
-
 function createErrorIcon(className = "icon-state"): SVGSVGElement {
   return createSvg("0 0 24 24", className, [
     {
@@ -332,7 +326,7 @@ class EmberclineHeatmapApp {
   private popoverSelection: PopoverSelection | null = null;
   /** The cell that was already pinned when the current press began; its click unpins it. */
   private unpinReservation: CellPosition | null = null;
-  private readonly modelSections = new Map<string, ModelSectionHandle>();
+  private readonly modelSections = new Map<string | null, ModelSectionHandle>();
 
   private readonly root: HTMLElement;
 
@@ -961,20 +955,6 @@ class EmberclineHeatmapApp {
   }
 
   private renderModels(summary: HeatmapSummary): void {
-    const msg = MESSAGES[this.locale];
-    if (summary.models.length === 0) {
-      this.clearModelsStack();
-      const panel = document.createElement("div");
-      panel.className = "state-panel state-empty";
-      panel.appendChild(createEmptyIcon());
-      const label = document.createElement("p");
-      label.className = "state-label";
-      label.textContent = msg.emptyLabel;
-      panel.appendChild(label);
-      this.modelsStackEl.appendChild(panel);
-      return;
-    }
-
     if (this.modelSections.size === 0) {
       this.modelsStackEl.replaceChildren();
     }
@@ -1013,7 +993,10 @@ class EmberclineHeatmapApp {
   ): void {
     const msg = MESSAGES[this.locale];
     handle.data = model;
-    handle.samplesEl.textContent = msg.formatSampleCount(model.totalSamples);
+    if (handle.samplesEl !== null) {
+      handle.samplesEl.textContent = msg.formatSampleCount(model.totalSamples);
+    }
+    const labelPrefix = model.model === null ? "" : `${model.model} `;
     model.regions.forEach((regionData, regionIdx) => {
       regionData.cells.forEach((cell, cellIdx) => {
         const cellEl = requireCellEl(handle, regionIdx, cellIdx);
@@ -1028,7 +1011,7 @@ class EmberclineHeatmapApp {
         }
         cellEl.setAttribute(
           "aria-label",
-          `${model.model} ${regionData.region} ${msg.formatGapRange(cell.gapStartMin, cell.gapEndMin)} ${this.formatCellRate(cell)} (${cell.hits}/${cell.total})`,
+          `${labelPrefix}${regionData.region} ${msg.formatGapRange(cell.gapStartMin, cell.gapEndMin)} ${this.formatCellRate(cell)} (${cell.hits}/${cell.total})`,
         );
       });
     });
@@ -1041,7 +1024,7 @@ class EmberclineHeatmapApp {
   }
 
   private isPopoverAt(
-    model: string,
+    model: string | null,
     regionIdx: number,
     cellIdx: number,
   ): boolean {
@@ -1055,7 +1038,7 @@ class EmberclineHeatmapApp {
   }
 
   private isPinnedAt(
-    model: string,
+    model: string | null,
     regionIdx: number,
     cellIdx: number,
   ): boolean {
@@ -1070,24 +1053,29 @@ class EmberclineHeatmapApp {
 
     const section = document.createElement("article");
     section.className = "model-section";
-    section.dataset.model = model.model;
 
-    const head = document.createElement("div");
-    head.className = "model-head";
+    let samplesEl: HTMLElement | null = null;
+    if (model.model !== null) {
+      section.dataset.model = model.model;
 
-    const nameEl = document.createElement("h2");
-    nameEl.className = "model-name";
-    nameEl.textContent = model.model;
+      const head = document.createElement("div");
+      head.className = "model-head";
 
-    const samplesEl = document.createElement("span");
-    samplesEl.className = "model-samples";
+      const nameEl = document.createElement("h2");
+      nameEl.className = "model-name";
+      nameEl.textContent = model.model;
 
-    appendNodes(head, nameEl, samplesEl);
+      samplesEl = document.createElement("span");
+      samplesEl.className = "model-samples";
+
+      appendNodes(head, nameEl, samplesEl);
+      section.appendChild(head);
+    }
 
     const grid = document.createElement("div");
     grid.className = "heatmap-grid";
     grid.setAttribute("role", "grid");
-    grid.setAttribute("aria-label", model.model);
+    grid.setAttribute("aria-label", model.model ?? msg.unobservedGridAria);
 
     const trackEls: HTMLElement[] = [];
     const cellEls: HTMLDivElement[][] = [];
@@ -1317,13 +1305,13 @@ class EmberclineHeatmapApp {
     appendNodes(axisCaptionRow, axisCaptionSpacer, axisCaption);
     grid.appendChild(axisCaptionRow);
 
-    appendNodes(section, head, grid);
+    section.appendChild(grid);
     this.updateModelSection(handle, model);
     return handle;
   }
 
   private showPopover(
-    model: string,
+    model: string | null,
     regionIdx: number,
     cellIdx: number,
     pinned: boolean,
@@ -1336,7 +1324,11 @@ class EmberclineHeatmapApp {
   }
 
   /** The one pin rule for mouse, touch and keyboard: pin this cell, or close it if pinned. */
-  private togglePin(model: string, regionIdx: number, cellIdx: number): void {
+  private togglePin(
+    model: string | null,
+    regionIdx: number,
+    cellIdx: number,
+  ): void {
     if (this.isPinnedAt(model, regionIdx, cellIdx)) {
       this.hidePopover();
     } else {
@@ -1356,7 +1348,7 @@ class EmberclineHeatmapApp {
     );
   }
 
-  private requireModelSection(model: string): ModelSectionHandle {
+  private requireModelSection(model: string | null): ModelSectionHandle {
     const handle = this.modelSections.get(model);
     if (!handle) {
       throw new Error(`Missing model section: ${model}`);

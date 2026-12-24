@@ -24,7 +24,8 @@ export interface RegionHeatmap {
 }
 
 export interface ModelHeatmap {
-  readonly model: string;
+  /** `null` is the single unobserved heatmap of a snapshot without any series. */
+  readonly model: string | null;
   readonly totalSamples: number;
   readonly slotCount: number;
   readonly resolutionMinutes: number;
@@ -40,6 +41,12 @@ export interface HeatmapSummary {
 
 export type ResolutionParseResult =
   { ok: true; value: ResolutionMinutes } | { ok: false; raw: string };
+
+interface ModelAccumulator {
+  totalSamples: number;
+  readonly regionTotals: Record<CoarseRegion, number>;
+  readonly regionAccumulators: Record<CoarseRegion, SlotAccumulator[]>;
+}
 
 interface SlotAccumulator {
   hits: number;
@@ -77,6 +84,24 @@ function createEmptyAccumulators(slotCount: number): SlotAccumulator[] {
     });
   }
   return list;
+}
+
+function createEmptyModelAccumulator(slotCount: number): ModelAccumulator {
+  return {
+    totalSamples: 0,
+    regionTotals: {
+      APAC: 0,
+      NAM: 0,
+      EUR: 0,
+      OTHER: 0,
+    },
+    regionAccumulators: {
+      APAC: createEmptyAccumulators(slotCount),
+      NAM: createEmptyAccumulators(slotCount),
+      EUR: createEmptyAccumulators(slotCount),
+      OTHER: createEmptyAccumulators(slotCount),
+    },
+  };
 }
 
 function finalizeCells(
@@ -151,33 +176,12 @@ export function aggregateModelHeatmaps(
     );
   }
 
-  const byModel = new Map<
-    string,
-    {
-      totalSamples: number;
-      regionTotals: Record<CoarseRegion, number>;
-      regionAccumulators: Record<CoarseRegion, SlotAccumulator[]>;
-    }
-  >();
+  const byModel = new Map<string, ModelAccumulator>();
 
   for (const series of snapshot.series) {
     let entry = byModel.get(series.model);
     if (!entry) {
-      entry = {
-        totalSamples: 0,
-        regionTotals: {
-          APAC: 0,
-          NAM: 0,
-          EUR: 0,
-          OTHER: 0,
-        },
-        regionAccumulators: {
-          APAC: createEmptyAccumulators(slotCount),
-          NAM: createEmptyAccumulators(slotCount),
-          EUR: createEmptyAccumulators(slotCount),
-          OTHER: createEmptyAccumulators(slotCount),
-        },
-      };
+      entry = createEmptyModelAccumulator(slotCount);
       byModel.set(series.model, entry);
     }
 
@@ -208,11 +212,12 @@ export function aggregateModelHeatmaps(
     }
   }
 
-  const sortedEntries = Array.from(byModel.entries()).sort(([a], [b]) =>
-    a.localeCompare(b),
-  );
+  const entries: [string | null, ModelAccumulator][] =
+    byModel.size === 0
+      ? [[null, createEmptyModelAccumulator(slotCount)]]
+      : Array.from(byModel.entries()).sort(([a], [b]) => a.localeCompare(b));
 
-  const models: ModelHeatmap[] = sortedEntries.map(([modelName, entry]) => {
+  const models: ModelHeatmap[] = entries.map(([model, entry]) => {
     const regions: RegionHeatmap[] = COARSE_REGIONS.map((region) => ({
       region,
       totalSamples: entry.regionTotals[region],
@@ -220,7 +225,7 @@ export function aggregateModelHeatmaps(
     }));
 
     return {
-      model: modelName,
+      model,
       totalSamples: entry.totalSamples,
       slotCount,
       resolutionMinutes,

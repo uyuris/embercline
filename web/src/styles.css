@@ -518,7 +518,7 @@ body {
   min-width: 0;
 }
 
-/* Empty / Loading / Error state */
+/* Loading / Error state */
 .state-panel {
   display: flex;
   flex-direction: column;

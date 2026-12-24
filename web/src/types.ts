@@ -54,8 +54,8 @@ export interface WeatherSnapshot {
   available_routes: string[];
   total_samples: number;
   evicted_samples: number;
-  overall_hit_rate: number | null;
-  overall_trend_delta: number | null;
+  gap_hit_rate: number | null;
+  gap_trend_delta: number | null;
   series: WeatherSeries[];
 }
 
@@ -178,8 +178,8 @@ export function parseWeatherSnapshot(raw: unknown): WeatherSnapshot {
     available_routes,
     total_samples,
     evicted_samples,
-    overall_hit_rate,
-    overall_trend_delta,
+    gap_hit_rate,
+    gap_trend_delta,
     series,
   } = raw;
 
@@ -194,8 +194,8 @@ export function parseWeatherSnapshot(raw: unknown): WeatherSnapshot {
     !Array.isArray(available_routes) ||
     !isNonNegativeInteger(total_samples) ||
     !isNonNegativeInteger(evicted_samples) ||
-    !isNullableNumber(overall_hit_rate) ||
-    !isNullableNumber(overall_trend_delta) ||
+    !isNullableNumber(gap_hit_rate) ||
+    !isNullableNumber(gap_trend_delta) ||
     !Array.isArray(series)
   ) {
     throw new Error("Invalid weather payload: missing required fields");
@@ -245,8 +245,8 @@ export function parseWeatherSnapshot(raw: unknown): WeatherSnapshot {
     available_routes,
     total_samples,
     evicted_samples,
-    overall_hit_rate,
-    overall_trend_delta,
+    gap_hit_rate,
+    gap_trend_delta,
     series: series.map((item, idx) => parseSeries(item, idx)),
   };
 }

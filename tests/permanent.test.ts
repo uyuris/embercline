@@ -1,28 +1,35 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import childProcess, { type SpawnOptions, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
 import {
+  chmodSync,
   copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
+  rmdirSync,
   rmSync,
   statSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { Readable } from "node:stream";
+import { type Duplex, Readable } from "node:stream";
 import { describe, it } from "node:test";
+import { pathToFileURL } from "node:url";
 import { runInNewContext } from "node:vm";
 import {
   acquireStateLock,
+  buildConversationTurn,
   buildRecordObservation,
+  CLIENT_VERSION,
   fetchWeatherSnapshot,
   LOCK_STALE_TTL_MS,
   MAX_STDIN_BYTES,
@@ -30,6 +37,7 @@ import {
   postRecordObservation,
   prepareStateFile,
   probeAndCleanStaleLock,
+  recordConversationTurn,
   releaseStateLock,
   removeInvalidRecordStatus,
   runDefaultMode,
@@ -39,6 +47,7 @@ import {
 import {
   BASE_MODEL_RE as CLIENT_BASE_MODEL_RE,
   EFFORT_SUFFIX_RE as CLIENT_EFFORT_SUFFIX_RE,
+  MIN_PREVIOUS_TOTAL_INPUT_TOKENS as CLIENT_MIN_PREVIOUS_TOTAL_INPUT_TOKENS,
   ROUTE_RE as CLIENT_ROUTE_RE,
   classifyReadRatioBand,
   normalizeBaseModel as clientNormalizeBaseModel,
@@ -52,6 +61,7 @@ import {
   scanTranscript,
   validateWeatherQueryParams,
 } from "../client/filter.mjs";
+import packageJson from "../package.json" with { type: "json" };
 import {
   checkEdgeCircuitBreaker,
   resetEdgeCircuitBreakerMemory,
@@ -61,6 +71,7 @@ import {
   DEFAULT_ROUTE,
   EFFORT_SUFFIX_RE,
   MAX_BATCH_OBSERVATIONS,
+  MIN_PREVIOUS_TOTAL_INPUT_TOKENS,
   normalizeBaseModel,
   ROUTE_RE,
   ValidationError,
@@ -101,6 +112,7 @@ import {
   MONTHLY_WRITE_CAP,
 } from "../src/weather-do.ts";
 import {
+  CLIENT_VERSION_HEADER,
   createWorkerHandler,
   MAX_POST_BODY_BYTES,
   RING_EDGE_CACHE_URL,
@@ -148,6 +160,301 @@ function makeResponse(
   };
 }
 
+/**
+ * Lets `run` see this process as a new one with exactly `args` and `env`, and
+ * returns what it wrote and the status it would have ended with.
+ */
+async function asNode(
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  onExit: () => void,
+  run: () => Promise<void>,
+) {
+  const saved = {
+    argv: process.argv,
+    env: process.env,
+    home: process.env.HOME,
+    exit: process.exit,
+    exitCode: process.exitCode,
+    stdoutWrite: process.stdout.write,
+    stderrWrite: process.stderr.write,
+  };
+  // os.homedir() reads HOME from the environment of the process, not from process.env
+  const setHome = (home: string | undefined) => {
+    if (home === undefined) {
+      delete saved.env.HOME;
+    } else {
+      saved.env.HOME = home;
+    }
+  };
+  const result = { status: 0, stdout: "", stderr: "" };
+  try {
+    process.argv = [process.execPath, ...args];
+    process.exitCode = undefined;
+    process.exit = ((code) => {
+      process.exitCode = code ?? process.exitCode;
+      onExit();
+    }) as typeof process.exit;
+    // The CLI writes strings; the test runner reports its own events as bytes
+    process.stdout.write = ((chunk: string | Uint8Array) => {
+      if (typeof chunk !== "string") {
+        return saved.stdoutWrite.call(process.stdout, chunk);
+      }
+      result.stdout += chunk;
+      return true;
+    }) as typeof process.stdout.write;
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      result.stderr += chunk;
+      return true;
+    }) as typeof process.stderr.write;
+    process.env = { ...env };
+    setHome(env.HOME);
+    await run();
+    result.status = Number(process.exitCode ?? 0);
+    return result;
+  } finally {
+    process.argv = saved.argv;
+    process.exit = saved.exit;
+    process.exitCode = saved.exitCode;
+    process.stdout.write = saved.stdoutWrite;
+    process.stderr.write = saved.stderrWrite;
+    process.env = saved.env;
+    setHome(saved.home);
+  }
+}
+
+let entryRuns = 0;
+
+/**
+ * Runs a CLI file as `node <script> <args>` would, without starting a process:
+ * a new copy of the module sees itself as the entry point and gets exactly `env`.
+ * Returns at process.exit, or without `exits` once the synchronous run is over.
+ */
+async function runEntry(
+  script: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  { exits = false } = {},
+) {
+  const exited = Promise.withResolvers<void>();
+  let deadline: NodeJS.Timeout | undefined;
+  try {
+    return await asNode([script, ...args], env, exited.resolve, async () => {
+      await import(`${pathToFileURL(script).href}?entry=${entryRuns++}`);
+      if (exits) {
+        deadline = setTimeout(
+          () => exited.reject(new Error(`${script} did not exit`)),
+          5_000,
+        );
+        await exited.promise;
+      } else {
+        await new Promise(setImmediate);
+      }
+    });
+  } finally {
+    clearTimeout(deadline);
+  }
+}
+
+const shQuote = (v: string) => `'${v.replaceAll("'", "'\\''")}'`;
+
+/**
+ * Runs a script as `node -e <script>` would, without starting a process: the
+ * script gets exactly `cwd` and `env`, and an uncaught error ends it with status 1.
+ */
+async function runNodeEval(
+  script: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+) {
+  const savedCwd = process.cwd();
+  const exited = new Error("exit");
+  let uncaught: unknown;
+  const evaluate = new Function("require", "script", "return eval(script)");
+  const result = await asNode(
+    [],
+    env,
+    () => {
+      throw exited;
+    },
+    async () => {
+      try {
+        process.chdir(cwd);
+        await evaluate(createRequire(import.meta.url), script);
+      } catch (err) {
+        uncaught = err;
+      } finally {
+        process.chdir(savedCwd);
+      }
+    },
+  );
+  if (uncaught !== undefined && uncaught !== exited) {
+    result.status = 1;
+    result.stderr += (uncaught as Error).stack;
+  }
+  return result;
+}
+
+/** Reads the output of `export -p`, which quotes values with '...' or "...". */
+function parseExports(text: string): NodeJS.ProcessEnv {
+  const quoted = /'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"/g;
+  return Object.fromEntries(
+    Array.from(
+      text.matchAll(/^export (\w+)=((?:'[^']*'|"(?:\\[\s\S]|[^"\\])*")*)$/gm),
+      ([, key, value = ""]) => [
+        key,
+        value.replace(
+          quoted,
+          (_, single?: string, double?: string) =>
+            single ?? (double ?? "").replace(/\\([\s\S])/g, "$1"),
+        ),
+      ],
+    ),
+  );
+}
+
+/**
+ * Starts one shell that runs every script given to `run` in a fresh subshell
+ * with `set -e`, and returns its stdout.
+ *
+ * `inProcess` holds a function for scripts that start `sh <file>`: a real `sh`
+ * reads the file with `$0` set to it, but each `node -e <script>` in it runs in
+ * this process, with the directory and variables that node would inherit.
+ * `inProcessFiles` also runs the commands that place and remove files in this process.
+ * `node` holds the replacement of node for scripts that run in the shell itself.
+ */
+function startShell({ cwd, env }: { cwd: string; env: NodeJS.ProcessEnv }) {
+  const dir = mkdtempSync(join(tmpdir(), "embercline-shell-"));
+  const file = (part: string) => join(dir, part);
+  const child = spawn(
+    "sh",
+    [
+      "-c",
+      `while read -r go <&3; do
+  (set -e; . "$1/script") >"$1/stdout" 2>"$1/stderr"
+  printf '%s\\4\n' "$?" >&3
+done`,
+      "sh",
+      dir,
+    ],
+    { cwd, env, stdio: ["ignore", "inherit", "inherit", "pipe"] },
+  );
+  const exit = once(child, "exit");
+  const channel = child.stdio[3] as Duplex;
+  channel.setEncoding("utf8");
+  const chunks = channel[Symbol.asyncIterator]();
+  let unread = "";
+  // The shell ends each message with "\x04\n"
+  const nextMessage = async () => {
+    let end = unread.indexOf("\x04\n");
+    while (end === -1) {
+      const { value, done } = await chunks.next();
+      if (done) {
+        return "";
+      }
+      unread += value;
+      end = unread.indexOf("\x04\n");
+    }
+    const message = unread.slice(0, end);
+    unread = unread.slice(end + 2);
+    return message;
+  };
+  const node = `node() {
+  { printf '%s\\0' node "$@"; pwd; printf '\\0'; export -p; printf '\\4\n'; } >&3
+  read -r go <&3 || exit 1
+  . ${shQuote(file("reply"))}
+}
+`;
+  const files = `answer_files() {
+  { printf '%s\\0' files "$@"; umask; printf '\\4\n'; } >&3
+  read -r status <&3 && IFS= read -r output <&3 || exit 1
+  if [ -n "$output" ]; then printf '%s\n' "$output"; fi
+  return "$status"
+}
+${["cp", "mv", "chmod", "mkdir", "dirname", "rm", "rmdir"].map((name) => `${name}() { answer_files ${name} "$@"; }\n`).join("")}`;
+  const inProcess = `sh() { command sh -c ${shQuote(`${node}. "$0"`)} "$@"; }
+`;
+  const inProcessFiles = `sh() { command sh -c ${shQuote(`${node}${files}. "$0"`)} "$@"; }
+`;
+  const answerFiles = ([command, ...args]: string[], umask: string) => {
+    const mask = Number.parseInt(umask, 8);
+    const [first = "", second = ""] = args;
+    let stdout = "";
+    let status = 0;
+    if (command === "rm" && first === "-f") {
+      for (const path of args.slice(1)) {
+        rmSync(path, { force: true });
+      }
+    } else if (command === "rmdir" && args.length === 1) {
+      try {
+        rmdirSync(first);
+      } catch {
+        status = 1;
+      }
+    } else if (args.length !== 2) {
+      assert.fail(`${command} ${args.join(" ")}`);
+    } else if (command === "cp") {
+      copyFileSync(first, second);
+      chmodSync(second, statSync(first).mode & 0o777 & ~mask);
+    } else if (command === "mv") {
+      renameSync(first, second);
+    } else if (command === "chmod") {
+      chmodSync(second, Number.parseInt(first, 8));
+    } else if (command === "mkdir" && first === "-p") {
+      mkdirSync(second, { recursive: true, mode: 0o777 & ~mask });
+    } else if (command === "dirname" && first === "--") {
+      stdout = dirname(second);
+    } else {
+      assert.fail(`${command} ${args.join(" ")}`);
+    }
+    channel.write(`${status}\n${stdout}\n`);
+  };
+  const answerNode = async (args: string[], cwd: string, exported: string) => {
+    const [flag, script] = args;
+    assert.ok(flag === "-e" && script && args.length === 2, args.join(" "));
+    const result = await runNodeEval(
+      script,
+      cwd.slice(0, -1),
+      parseExports(exported),
+    );
+    writeFileSync(
+      file("reply"),
+      `printf %s ${shQuote(result.stdout)}
+printf %s ${shQuote(result.stderr)} >&2
+return ${result.status}
+`,
+    );
+    channel.write("\n");
+  };
+  return {
+    node,
+    inProcess,
+    inProcessFiles,
+    async run(script: string) {
+      writeFileSync(file("script"), script);
+      channel.write("\n");
+      let message = await nextMessage();
+      while (message.includes("\0")) {
+        const [command, ...fields] = message.split("\0");
+        if (command === "node") {
+          const [cwd = "", exported = ""] = fields.splice(-2);
+          await answerNode(fields, cwd, exported);
+        } else {
+          answerFiles(fields.slice(0, -1), fields.at(-1) ?? "");
+        }
+        message = await nextMessage();
+      }
+      assert.equal(message, "0", readFileSync(file("stderr"), "utf8"));
+      return readFileSync(file("stdout"), "utf8");
+    },
+    async close() {
+      channel.end();
+      await exit;
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
 describe("Embercline permanent aggregation pipeline (c)", () => {
   it("extracts consecutive pairs, enforces all self-inflicted exclusions, and classifies 50% boundary", () => {
     // Direct band boundary verification
@@ -168,29 +475,29 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     const scan = {
       responses: [
         // 1. First turn -> excluded (first_turn)
-        makeResponse(1, baseEpoch, "gemini-4-neon-medium", 1000, 0),
-        // 2. Exact 50% boundary (500/1000) -> accepted, cache_hit=false, band="25_50"
-        makeResponse(2, baseEpoch + 60, "gemini-4-neon-medium", 500, 500),
-        // 3. Just above 50% boundary (501/1000) -> accepted, cache_hit=true, band="50_75"
-        makeResponse(3, baseEpoch + 120, "gemini-4-neon-medium", 499, 501),
+        makeResponse(1, baseEpoch, "gemini-4-neon-medium", 10000, 0),
+        // 2. Exact 50% boundary (5000/10000) -> accepted, cache_hit=false, band="25_50"
+        makeResponse(2, baseEpoch + 60, "gemini-4-neon-medium", 5000, 5000),
+        // 3. Just above 50% boundary (5001/10000) -> accepted, cache_hit=true, band="50_75"
+        makeResponse(3, baseEpoch + 120, "gemini-4-neon-medium", 4999, 5001),
         // 4. Effort suffix change (medium -> high) -> excluded (model_mismatch)
-        makeResponse(4, baseEpoch + 180, "gemini-4-neon-high", 200, 900),
+        makeResponse(4, baseEpoch + 180, "gemini-4-neon-high", 2000, 9000),
         // 5. Same high model, settings change at step 5 -> excluded (user_settings_change)
-        makeResponse(6, baseEpoch + 240, "gemini-4-neon-high", 200, 900),
-        // 6. Total tokens decreased (1100 -> 1000) -> excluded (input_tokens_decreased)
-        makeResponse(7, baseEpoch + 300, "gemini-4-neon-high", 200, 800),
-        // 7. Non-positive total tokens (0) -> excluded (input_tokens_decreased)
-        makeResponse(8, baseEpoch + 360, "gemini-4-neon-high", 0, 0),
-        // 8. Negative gap (-1s) -> excluded (gap_out_of_range)
-        makeResponse(9, baseEpoch + 359, "gemini-4-neon-high", 100, 900),
+        makeResponse(6, baseEpoch + 240, "gemini-4-neon-high", 2000, 9000),
+        // 6. Total tokens decreased (11000 -> 10000) -> excluded (input_tokens_decreased)
+        makeResponse(7, baseEpoch + 300, "gemini-4-neon-high", 2000, 8000),
+        // 7. Negative gap (-1s) -> excluded (gap_out_of_range)
+        makeResponse(8, baseEpoch + 299, "gemini-4-neon-high", 1000, 9000),
+        // 8. Non-positive total tokens (0) -> excluded (input_tokens_decreased)
+        makeResponse(9, baseEpoch + 360, "gemini-4-neon-high", 0, 0),
         // 9. Switch to new valid model -> excluded (model_mismatch)
-        makeResponse(10, baseEpoch + 420, "claude-opus-5-high", 250, 750),
+        makeResponse(10, baseEpoch + 420, "claude-opus-5-high", 2500, 7500),
         // 10. Consecutive new valid model -> accepted with effort stripped
-        makeResponse(11, baseEpoch + 480, "claude-opus-5-high", 250, 750),
+        makeResponse(11, baseEpoch + 480, "claude-opus-5-high", 2500, 7500),
         // 11. Switch to invalid model format -> excluded (model_mismatch)
-        makeResponse(12, baseEpoch + 540, "bad/model", 250, 750),
+        makeResponse(12, baseEpoch + 540, "bad/model", 2500, 7500),
         // 12. Consecutive invalid model format -> excluded (unsupported_model)
-        makeResponse(13, baseEpoch + 580, "bad/model", 250, 750),
+        makeResponse(13, baseEpoch + 580, "bad/model", 2500, 7500),
       ],
       settingsChangeSteps: [5],
       truncated: false,
@@ -215,8 +522,8 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       [4, false, "model_mismatch"],
       [6, false, "user_settings_change"],
       [7, false, "input_tokens_decreased"],
-      [8, false, "input_tokens_decreased"],
-      [9, false, "gap_out_of_range"],
+      [8, false, "gap_out_of_range"],
+      [9, false, "input_tokens_decreased"],
       [10, false, "model_mismatch"],
       [11, true, null],
       [12, false, "model_mismatch"],
@@ -297,6 +604,64 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       continuous.observations,
     );
 
+    // Up to 4,100 tokens of previous total input, hits and misses are excluded alike; the turn after is
+    // measured from the excluded one, in one scan or restored from the cursor
+    for (const [previous, reason] of [
+      [2578, "input_too_short"],
+      [4100, "input_too_short"],
+      [4101, null],
+    ] as const) {
+      for (const read of [previous, 0]) {
+        const turns = [
+          makeResponse(1, baseEpoch, "gpt-5", previous, 0),
+          makeResponse(2, baseEpoch + 10, "gpt-5", 10_000 - read, read),
+          makeResponse(3, baseEpoch + 30, "gpt-5", 9999, 5001),
+        ];
+        const whole = evaluateGrowing(turns, null);
+        assert.deepEqual(
+          whole.evaluations.map((e) => e.reason),
+          ["first_turn", reason, null],
+        );
+        assert.deepEqual(
+          whole.observations.map((o) => [
+            o.gap_seconds,
+            o.cache_hit,
+            o.read_ratio_band,
+          ]),
+          [
+            ...(reason === null
+              ? [[10, read > 0, read > 0 ? "75_100" : "0"]]
+              : []),
+            [20, true, "50_75"],
+          ],
+        );
+        for (const sent of [1, 2]) {
+          const resumed = evaluateGrowing(
+            turns,
+            whole.plan[sent - 1]?.cursor ?? assert.fail(),
+          );
+          assert.deepEqual(resumed.evaluations, whole.evaluations.slice(sent));
+          assert.deepEqual(resumed.nextCursor, whole.nextCursor);
+        }
+      }
+    }
+    // A decrease is reported before a short input, and a short input before the gap
+    assert.deepEqual(
+      evaluateGrowing(
+        [
+          makeResponse(1, baseEpoch, "gpt-5", 3000, 0),
+          makeResponse(2, baseEpoch + 10, "gpt-5", 2000, 0),
+          makeResponse(3, baseEpoch + 5, "gpt-5", 9000, 0),
+        ],
+        null,
+      ).evaluations.map((e) => e.reason),
+      ["first_turn", "input_tokens_decreased", "input_too_short"],
+    );
+    assert.equal(
+      CLIENT_MIN_PREVIOUS_TOTAL_INPUT_TOKENS,
+      MIN_PREVIOUS_TOTAL_INPUT_TOKENS,
+    );
+
     // Client regex constants match server normalize.ts exactly
     assert.equal(CLIENT_EFFORT_SUFFIX_RE.source, EFFORT_SUFFIX_RE.source);
     assert.equal(CLIENT_BASE_MODEL_RE.source, BASE_MODEL_RE.source);
@@ -357,8 +722,8 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     const gapBoundaryOver = evaluateTranscriptPairs(
       {
         responses: [
-          makeResponse(9, baseEpoch + 359, "gemini-4-neon-high", 100, 900),
-          makeResponse(12, baseEpoch + 3960, "gemini-4-neon-high", 100, 900),
+          makeResponse(9, baseEpoch + 359, "gemini-4-neon-high", 1000, 9000),
+          makeResponse(12, baseEpoch + 3960, "gemini-4-neon-high", 1000, 9000),
         ],
         settingsChangeSteps: [],
         truncated: false,
@@ -369,7 +734,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
           last_step_index: 9,
           last_epoch: baseEpoch + 359,
           last_model: "gemini-4-neon-high",
-          last_total_tokens: 1000,
+          last_total_tokens: 10_000,
           last_settings_hash: settingsHashA,
           updated_epoch: baseEpoch + 359,
         },
@@ -384,8 +749,8 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     const gapBoundaryExact = evaluateTranscriptPairs(
       {
         responses: [
-          makeResponse(12, baseEpoch + 3960, "gemini-4-neon-high", 100, 900),
-          makeResponse(13, baseEpoch + 7560, "gemini-4-neon-high", 250, 750),
+          makeResponse(12, baseEpoch + 3960, "gemini-4-neon-high", 1000, 9000),
+          makeResponse(13, baseEpoch + 7560, "gemini-4-neon-high", 2500, 7500),
         ],
         settingsChangeSteps: [],
         truncated: false,
@@ -410,9 +775,9 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     // Local settings hash change since the cursor -> every unsent pair excluded (settings_hash_changed)
     const nextScan = {
       responses: [
-        makeResponse(13, baseEpoch + 7560, "gemini-4-neon-high", 250, 750),
-        makeResponse(14, baseEpoch + 7740, "gemini-4-neon-high", 200, 800),
-        makeResponse(15, baseEpoch + 7745, "gemini-4-neon-high", 200, 800),
+        makeResponse(13, baseEpoch + 7560, "gemini-4-neon-high", 2500, 7500),
+        makeResponse(14, baseEpoch + 7740, "gemini-4-neon-high", 2000, 8000),
+        makeResponse(15, baseEpoch + 7745, "gemini-4-neon-high", 2000, 8000),
       ],
       settingsChangeSteps: [],
       truncated: false,
@@ -423,7 +788,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
         last_step_index: 13,
         last_epoch: baseEpoch + 7560,
         last_model: "gemini-4-neon-high",
-        last_total_tokens: 1000,
+        last_total_tokens: 10_000,
         last_settings_hash: settingsHashA,
         updated_epoch: baseEpoch + 7560,
       },
@@ -448,40 +813,40 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     const freshnessScan = {
       responses: [
         // Step 1: older first turn
-        makeResponse(1, freshnessNow - 3700, "gemini-4-neon-medium", 1000, 0),
+        makeResponse(1, freshnessNow - 3700, "gemini-4-neon-medium", 10000, 0),
         // Step 2: 3601s old -> stale_observation (prev & cursor still advance)
         makeResponse(
           2,
           freshnessNow - MAX_GAP_SECONDS - 1,
           "gemini-4-neon-medium",
-          200,
-          800,
+          2000,
+          8000,
         ),
         // Step 3: exact 3600s old boundary (gap=1s from step 2) -> accepted
         makeResponse(
           3,
           freshnessNow - MAX_GAP_SECONDS,
           "gemini-4-neon-medium",
-          200,
-          800,
+          2000,
+          8000,
         ),
         // Step 4: fresh turn (gap=3600s from step 3, age=0s) -> accepted
-        makeResponse(4, freshnessNow, "gemini-4-neon-medium", 200, 800),
+        makeResponse(4, freshnessNow, "gemini-4-neon-medium", 2000, 8000),
         // Step 5: exact +300s future boundary -> accepted
         makeResponse(
           5,
           freshnessNow + MAX_FUTURE_SKEW_SECONDS,
           "gemini-4-neon-medium",
-          200,
-          800,
+          2000,
+          8000,
         ),
         // Step 6: +301s future -> future_observation (cursor still advances to step 6)
         makeResponse(
           6,
           freshnessNow + MAX_FUTURE_SKEW_SECONDS + 1,
           "gemini-4-neon-medium",
-          200,
-          800,
+          2000,
+          8000,
         ),
       ],
       settingsChangeSteps: [],
@@ -518,6 +883,89 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       freshnessNow + MAX_FUTURE_SKEW_SECONDS + 1,
     );
     assert.equal(freshnessResult.nextCursor?.updated_epoch, freshnessNow);
+  });
+
+  it("keeps the settings hash across cache-neutral settings and changes it for everything else", () => {
+    const home = mkdtempSync(join(tmpdir(), "embercline-settings-"));
+    try {
+      const cli = ".gemini/antigravity-cli/settings.json";
+      const raw = [
+        ".gemini/config/config.json",
+        ".gemini/config/hooks.json",
+        ".gemini/config/mcp_config.json",
+      ];
+      const write = (rel: string, content: string | Buffer) =>
+        writeFileSync(join(home, rel), content);
+      const digest = () => computeLocalSettingsHash({ homeDir: home });
+      const digestOf = (content: string | Buffer) => {
+        write(cli, content);
+        return digest();
+      };
+      mkdirSync(join(home, ".gemini/antigravity-cli"), { recursive: true });
+      mkdirSync(join(home, ".gemini/config"));
+      for (const rel of raw) {
+        write(rel, '{"a":1,"title":"t"}');
+      }
+
+      const base =
+        '{"model":"m","showTips":true,"nest":{"b":[1,2],"a":{"title":"x"}}}';
+      const baseHash = digestOf(base);
+      for (const same of [
+        // Cache-neutral keys added, changed, and removed again
+        `{"trustedWorkspaces":["/w"],"title":"t","showFeedbackSurvey":false,${base.slice(1)}`,
+        `{"trustedWorkspaces":["/w","/x"],"title":{"command":"c"},"showFeedbackSurvey":true,${base.slice(1)}`,
+        base,
+        // Key order and whitespace
+        '{ "nest": {"a": {"title": "x"},\n "b": [1, 2]},\n "showTips": true, "model": "m" }\n',
+      ]) {
+        assert.equal(digestOf(same), baseHash, same);
+      }
+
+      const changed: Array<string | Buffer> = [
+        `{"unknown":1,${base.slice(1)}`,
+        `{"__proto__":{"a":1},${base.slice(1)}`,
+        base.replace('"m"', '"n"'),
+        base.replace("true", "false"),
+        base.replace("[1,2]", "[2,1]"),
+        base.replace('"title":"x"', '"title":"y"'),
+        // Not JSON with an object at the top level: broken, array, null, BOM, invalid UTF-8
+        base.slice(0, -1),
+        `[${base}]`,
+        "null",
+        `\uFEFF${base}`,
+        Buffer.from(base.replace('"m"', '"\xff"'), "latin1"),
+        Buffer.from(base.replace('"m"', '"\xfe"'), "latin1"),
+      ];
+      const hashes = [baseHash, ...changed.map(digestOf)];
+      rmSync(join(home, cli));
+      hashes.push(digest());
+      write(cli, base);
+      for (const rel of raw) {
+        // The other files are compared byte for byte
+        write(rel, '{"a":1, "title":"t"}');
+        hashes.push(digest());
+        write(rel, '{"a":1,"title":"t"}');
+      }
+      assert.equal(new Set(hashes).size, hashes.length);
+      assert.equal(digest(), baseHash);
+
+      // Digest shared with the fleet's own sender
+      for (const [rel, content] of [
+        [raw[0], '{"a":1}'],
+        [raw[1], '{"b":2}'],
+        [raw[2], '{"c":3}'],
+      ] as const) {
+        write(rel as string, content);
+      }
+      assert.equal(
+        digestOf(
+          '{"b":1,"10":1,"9":2,"__proto__":{"2":0,"10":{"title":1}},"B":3}',
+        ),
+        "808c9e47dbc030ccf7b0934360f30738849b0b0d2372cc136e0c76f183cba042",
+      );
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it("normalizes and validates observations including effort stripping, gap_seconds=3600, and fail-fast rejections", () => {
@@ -689,9 +1137,9 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       {
         model: "gpt-5",
         gap_seconds: 60,
-        previous_total_input_tokens: 1000,
-        total_input_tokens: 3000,
-        cache_read_tokens: 500,
+        previous_total_input_tokens: 10_000,
+        total_input_tokens: 30_000,
+        cache_read_tokens: 5000,
       },
       "APAC",
     );
@@ -704,9 +1152,9 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
         model: "gpt-5",
         route: "sdk-a",
         gap_seconds: 60,
-        previous_total_input_tokens: 1000,
-        total_input_tokens: 3000,
-        cache_read_tokens: 501,
+        previous_total_input_tokens: 10_000,
+        total_input_tokens: 30_000,
+        cache_read_tokens: 5001,
       },
       "NAM",
     );
@@ -718,9 +1166,9 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       {
         model: "gpt-5",
         gap_seconds: 60,
-        previous_total_input_tokens: 1000,
-        total_input_tokens: 3000,
-        cache_read_tokens: 1000,
+        previous_total_input_tokens: 10_000,
+        total_input_tokens: 30_000,
+        cache_read_tokens: 10000,
       },
       "APAC",
     );
@@ -745,9 +1193,9 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       {
         model: "gpt-5",
         gap_seconds: 60,
-        previous_total_input_tokens: 1000,
-        total_input_tokens: 3000,
-        cache_read_tokens: 750,
+        previous_total_input_tokens: 10_000,
+        total_input_tokens: 30_000,
+        cache_read_tokens: 7500,
         cache_hit: true,
         read_ratio_band: "75_100",
       },
@@ -757,14 +1205,14 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     assert.equal(rawWithMatching.read_ratio_band, "75_100");
 
     const tokens = {
-      previous_total_input_tokens: 1000,
-      total_input_tokens: 3000,
-      cache_read_tokens: 500,
+      previous_total_input_tokens: 10_000,
+      total_input_tokens: 30_000,
+      cache_read_tokens: 5000,
     };
     const badTokenCases: Array<[Record<string, unknown>, RegExp]> = [
       [
-        { ...tokens, previous_total_input_tokens: 0 },
-        / previous_total_input_tokens: must be a positive integer$/,
+        { ...tokens, previous_total_input_tokens: 4100 },
+        / previous_total_input_tokens: must be an integer greater than or equal to 4101$/,
       ],
       [
         { ...tokens, total_input_tokens: 0 },
@@ -775,8 +1223,8 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
         / total_input_tokens: must be a positive integer$/,
       ],
       [
-        { ...tokens, previous_total_input_tokens: 100.5 },
-        / previous_total_input_tokens: must be a positive integer$/,
+        { ...tokens, previous_total_input_tokens: 5000.5 },
+        / previous_total_input_tokens: must be an integer greater than or equal to 4101$/,
       ],
       [
         { ...tokens, cache_read_tokens: -1 },
@@ -889,13 +1337,13 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     // Recent half: 3 samples at gap=60s (2 hits, 1 miss -> 2/3) + 1 sample at gap=3600s (hit, recent-only)
     const earlierScan = {
       responses: [
-        makeResponse(1, baseEpoch, "gemini-4-neon-medium", 1000, 0),
+        makeResponse(1, baseEpoch, "gemini-4-neon-medium", 10000, 0),
         // hit (75_100)
-        makeResponse(2, baseEpoch + 60, "gemini-4-neon-medium", 200, 800),
+        makeResponse(2, baseEpoch + 60, "gemini-4-neon-medium", 2000, 8000),
         // miss (50% exact -> 25_50)
-        makeResponse(3, baseEpoch + 120, "gemini-4-neon-medium", 500, 500),
+        makeResponse(3, baseEpoch + 120, "gemini-4-neon-medium", 5000, 5000),
         // miss (1_25)
-        makeResponse(4, baseEpoch + 180, "gemini-4-neon-medium", 900, 100),
+        makeResponse(4, baseEpoch + 180, "gemini-4-neon-medium", 9000, 1000),
       ],
       settingsChangeSteps: [],
       truncated: false,
@@ -910,13 +1358,13 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
 
     const recentScanPart1 = {
       responses: [
-        makeResponse(1, baseEpoch + 10_000, "gemini-4-neon-medium", 1000, 0),
-        // hit (501/1000 -> 50_75)
-        makeResponse(2, baseEpoch + 10_060, "gemini-4-neon-medium", 499, 501),
+        makeResponse(1, baseEpoch + 10_000, "gemini-4-neon-medium", 10000, 0),
+        // hit (5001/10000 -> 50_75)
+        makeResponse(2, baseEpoch + 10_060, "gemini-4-neon-medium", 4999, 5001),
         // hit (75_100)
-        makeResponse(3, baseEpoch + 10_120, "gemini-4-neon-medium", 100, 900),
+        makeResponse(3, baseEpoch + 10_120, "gemini-4-neon-medium", 1000, 9000),
         // miss (0)
-        makeResponse(4, baseEpoch + 10_180, "gemini-4-neon-medium", 1000, 0),
+        makeResponse(4, baseEpoch + 10_180, "gemini-4-neon-medium", 10000, 0),
       ],
       settingsChangeSteps: [],
       truncated: false,
@@ -931,9 +1379,9 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
 
     const recentScanPart2 = {
       responses: [
-        makeResponse(4, baseEpoch + 10_180, "gemini-4-neon-medium", 1000, 0),
+        makeResponse(4, baseEpoch + 10_180, "gemini-4-neon-medium", 10000, 0),
         // hit at exact 3600s -> gap_minute=59 (recent-only)
-        makeResponse(5, baseEpoch + 13_780, "gemini-4-neon-medium", 100, 900),
+        makeResponse(5, baseEpoch + 13_780, "gemini-4-neon-medium", 1000, 9000),
       ],
       settingsChangeSteps: [],
       truncated: false,
@@ -1139,7 +1587,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       ],
     );
     assert.equal(pairs2.total_samples, 4);
-    assert.equal(pairs2.overall_hit_rate, 0.5);
+    assert.equal(pairSnapshot(2, { gap_seconds: 60 }).gap_hit_rate, 0.5);
     assert.equal(pairSnapshot(2, { route: "route-b" }).total_samples, 2);
     assert.equal(pairSnapshot(1).total_samples, 5);
     assert.deepEqual(pairSnapshot(3).available_models, []);
@@ -1185,10 +1633,22 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     assert.deepEqual(snapshot.available_routes, ["agy-cli", "custom-harness"]);
     // Total: 3 earlier + 4 recent + 1 second-route = 8
     assert.equal(snapshot.total_samples, 8);
-    // Overall hits: 1 earlier + 3 recent + 1 second-route = 5 -> 5/8 = 0.625
-    assert.equal(snapshot.overall_hit_rate, 0.625);
-    // Overall earlier: 1/3, overall recent: 4/5 = 0.8 -> delta = 0.8 - 1/3 = 0.466666... -> round4 = 0.4667
-    assert.equal(snapshot.overall_trend_delta, 0.4667);
+    // Without gap_seconds there is no single rate, however many samples exist
+    assert.equal(snapshot.gap_hit_rate, null);
+    assert.equal(snapshot.gap_trend_delta, null);
+    // [0, 300) merges both routes: 4/7 hits, earlier 1/3, recent 3/4 -> delta = 0.41666...
+    const gapSnapshot = buildWeatherSnapshot(
+      slots,
+      validateWeatherQueryFromJson(
+        { resolution_minutes: 5, gap_seconds: 60 },
+        "APAC",
+      ),
+      "APAC",
+      nowMs,
+    );
+    assert.equal(gapSnapshot.total_samples, 7);
+    assert.equal(gapSnapshot.gap_hit_rate, 0.5714);
+    assert.equal(gapSnapshot.gap_trend_delta, 0.4167);
 
     // Check agy-cli series buckets in snapshot
     const agySeries = snapshot.series.find((s) => s.route === "agy-cli");
@@ -1379,8 +1839,8 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       assert.equal(snap.filters.gap_seconds, gap);
       assert.deepEqual(snap.filters.gap_bucket_seconds, bucket);
       assert.equal(snap.total_samples, total);
-      assert.equal(snap.overall_hit_rate, hitRate);
-      assert.equal(snap.overall_trend_delta, trend);
+      assert.equal(snap.gap_hit_rate, hitRate);
+      assert.equal(snap.gap_trend_delta, trend);
       assert.equal(snap.series.length, 1);
       assert.equal(snap.series[0]?.total_samples, total);
       // Exactly the matching bucket of the unfiltered snapshot, unchanged
@@ -1399,6 +1859,8 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     assert.equal(all.filters.gap_seconds, null);
     assert.equal(all.filters.gap_bucket_seconds, null);
     assert.equal(all.total_samples, 8);
+    assert.equal(all.gap_hit_rate, null);
+    assert.equal(all.gap_trend_delta, null);
 
     // Without a model filter, only series observed in the bucket remain; available_* stay unfiltered
     const lateOnly = snapshotFor(420, 5);
@@ -1422,8 +1884,8 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
         gap_bucket_seconds: [1200, 1500],
       },
       total_samples: 0,
-      overall_hit_rate: null,
-      overall_trend_delta: null,
+      gap_hit_rate: null,
+      gap_trend_delta: null,
       series: [],
     });
 
@@ -1797,7 +2259,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     assert.equal(DAILY_WRITE_CAP, 90_000);
     assert.equal(MONTHLY_WRITE_CAP, 27_000_000);
 
-    const assertSecurityHeaders = (res: Response) => {
+    const assertApiHeaders = (res: Response) => {
       assert.equal(
         res.headers.get("Content-Security-Policy"),
         "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
@@ -1805,6 +2267,18 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       assert.equal(res.headers.get("X-Content-Type-Options"), "nosniff");
       assert.equal(res.headers.get("X-Frame-Options"), "DENY");
       assert.equal(res.headers.get("Referrer-Policy"), "no-referrer");
+      assert.equal(res.headers.get(CLIENT_VERSION_HEADER), packageJson.version);
+      if (
+        res.status !== 204 &&
+        res.headers.has("Access-Control-Allow-Origin")
+      ) {
+        assert.equal(
+          res.headers.get("Access-Control-Expose-Headers"),
+          res.headers.has("Retry-After")
+            ? `Retry-After, ${CLIENT_VERSION_HEADER}`
+            : CLIENT_VERSION_HEADER,
+        );
+      }
     };
 
     const mockStorage = createMockDoState();
@@ -1842,7 +2316,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
         "Content-Type, Accept",
       );
       assert.equal(optRes.headers.get("Access-Control-Max-Age"), "86400");
-      assertSecurityHeaders(optRes);
+      assertApiHeaders(optRes);
     }
     assert.equal(getDoFetchCount(), 0);
 
@@ -1853,7 +2327,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     );
     assert.equal(healthRes.status, 200);
     assert.equal(healthRes.headers.get("Access-Control-Allow-Origin"), "*");
-    assertSecurityHeaders(healthRes);
+    assertApiHeaders(healthRes);
 
     const unknownApiRes = await worker.fetch(
       new Request("https://embercline.test/api/v1/nope"),
@@ -1861,7 +2335,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     );
     assert.equal(unknownApiRes.status, 404);
     assert.equal(unknownApiRes.headers.get("Access-Control-Allow-Origin"), "*");
-    assertSecurityHeaders(unknownApiRes);
+    assertApiHeaders(unknownApiRes);
 
     const badMethodRes = await worker.fetch(
       new Request("https://embercline.test/api/v1/weather", { method: "POST" }),
@@ -1869,7 +2343,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     );
     assert.equal(badMethodRes.status, 405);
     assert.equal(badMethodRes.headers.get("Access-Control-Allow-Origin"), "*");
-    assertSecurityHeaders(badMethodRes);
+    assertApiHeaders(badMethodRes);
 
     // 415 Unsupported Media Type on missing or non-JSON Content-Type; no ACAO on POST
     const res415Missing = await worker.fetch(
@@ -1886,7 +2360,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       res415Missing.headers.get("Access-Control-Allow-Origin"),
       null,
     );
-    assertSecurityHeaders(res415Missing);
+    assertApiHeaders(res415Missing);
     assert.equal(
       ((await res415Missing.json()) as { error: string }).error,
       "unsupported_media_type",
@@ -1902,7 +2376,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     );
     assert.equal(res415Text.status, 415);
     assert.equal(res415Text.headers.get("Access-Control-Allow-Origin"), null);
-    assertSecurityHeaders(res415Text);
+    assertApiHeaders(res415Text);
 
     // 403 Forbidden on browser Origin or cross-site/same-site Sec-Fetch-Site; no ACAO
     const res403Origin = await worker.fetch(
@@ -1920,7 +2394,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     );
     assert.equal(res403Origin.status, 403);
     assert.equal(res403Origin.headers.get("Access-Control-Allow-Origin"), null);
-    assertSecurityHeaders(res403Origin);
+    assertApiHeaders(res403Origin);
     assert.equal(
       ((await res403Origin.json()) as { error: string }).error,
       "forbidden",
@@ -1944,7 +2418,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       res403CrossSite.headers.get("Access-Control-Allow-Origin"),
       null,
     );
-    assertSecurityHeaders(res403CrossSite);
+    assertApiHeaders(res403CrossSite);
 
     // 413 Payload Too Large (> 16384 bytes) via Content-Length and via actual body, 0 DO calls, no ACAO
     const oversizedBody = JSON.stringify({
@@ -1970,7 +2444,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     );
     assert.equal(res413Header.status, 413);
     assert.equal(res413Header.headers.get("Access-Control-Allow-Origin"), null);
-    assertSecurityHeaders(res413Header);
+    assertApiHeaders(res413Header);
     assert.equal(
       ((await res413Header.json()) as { error: string }).error,
       "payload_too_large",
@@ -1986,7 +2460,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     );
     assert.equal(res413Actual.status, 413);
     assert.equal(res413Actual.headers.get("Access-Control-Allow-Origin"), null);
-    assertSecurityHeaders(res413Actual);
+    assertApiHeaders(res413Actual);
     assert.equal(getDoFetchCount(), 0);
 
     // 400 unknown keys on POST top-level, batch atomic rejection, and GET search params -> 0 DO calls
@@ -2009,7 +2483,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     );
     assert.equal(res400Top.status, 400);
     assert.equal(res400Top.headers.get("Access-Control-Allow-Origin"), null);
-    assertSecurityHeaders(res400Top);
+    assertApiHeaders(res400Top);
 
     const res400BatchPartial = await worker.fetch(
       new Request("https://embercline.test/api/v1/observations", {
@@ -2057,9 +2531,9 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     const togetherReason =
       "is required: previous_total_input_tokens, total_input_tokens, and cache_read_tokens must be provided together";
     const tokens = {
-      previous_total_input_tokens: 900,
-      total_input_tokens: 1000,
-      cache_read_tokens: 800,
+      previous_total_input_tokens: 9000,
+      total_input_tokens: 10_000,
+      cache_read_tokens: 8000,
     };
     const mixed = await post400(
       JSON.stringify({
@@ -2092,6 +2566,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
           { ...valid, ...tokens, previous_total_input_tokens: undefined },
           { ...valid, ...tokens, total_input_tokens: undefined },
           { ...valid, ...tokens, cache_read_tokens: undefined },
+          { ...valid, ...tokens, previous_total_input_tokens: 4100 },
         ],
       }),
     );
@@ -2127,11 +2602,16 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
         [12, "previous_total_input_tokens", togetherReason],
         [13, "total_input_tokens", togetherReason],
         [14, "cache_read_tokens", togetherReason],
+        [
+          15,
+          "previous_total_input_tokens",
+          "must be an integer greater than or equal to 4101",
+        ],
       ],
     );
     assert.equal(
       mixed.message,
-      `Invalid observations: 12 of 15. First: index 1, model: ${modelReason}`,
+      `Invalid observations: 13 of 16. First: index 1, model: ${modelReason}`,
     );
     const singleInvalid = await post400(
       JSON.stringify({ observation: { ...valid, [marker]: marker } }),
@@ -2178,7 +2658,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     );
     assert.equal(res400Get.status, 400);
     assert.equal(res400Get.headers.get("Access-Control-Allow-Origin"), "*");
-    assertSecurityHeaders(res400Get);
+    assertApiHeaders(res400Get);
     assert.equal(getDoFetchCount(), 0);
 
     // Seed observations using minimal 3-field, raw tokens, batch, and with/without query
@@ -2200,7 +2680,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       const res = await worker.fetch(req, env);
       assert.equal(res.status, 200);
       assert.equal(res.headers.get("Access-Control-Allow-Origin"), null);
-      assertSecurityHeaders(res);
+      assertApiHeaders(res);
       return (await res.json()) as ObservationResponse;
     };
 
@@ -2225,17 +2705,17 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
           model: "gpt-5-high",
           route: "agy-cli",
           gap_seconds: 60,
-          previous_total_input_tokens: 1000,
-          total_input_tokens: 3000,
-          cache_read_tokens: 800,
+          previous_total_input_tokens: 10_000,
+          total_input_tokens: 30_000,
+          cache_read_tokens: 8000,
         },
         {
           model: "gpt-5-high",
           route: "agy-cli",
           gap_seconds: 120,
-          previous_total_input_tokens: 1000,
-          total_input_tokens: 3000,
-          cache_read_tokens: 500, // exact 50% -> miss
+          previous_total_input_tokens: 10_000,
+          total_input_tokens: 30_000,
+          cache_read_tokens: 5000, // exact 50% -> miss
         },
         {
           model: "claude-opus-4-medium",
@@ -2247,9 +2727,9 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
           model: "claude-opus-4-medium",
           route: "custom-cli",
           gap_seconds: 60,
-          previous_total_input_tokens: 1000,
-          total_input_tokens: 3000,
-          cache_read_tokens: 501, // >50% -> hit
+          previous_total_input_tokens: 10_000,
+          total_input_tokens: 30_000,
+          cache_read_tokens: 5001, // >50% -> hit
         },
         {
           model: "claude-opus-4-medium",
@@ -2327,7 +2807,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     );
     assert.equal(getAllRes.status, 200);
     assert.equal(getAllRes.headers.get("Access-Control-Allow-Origin"), "*");
-    assertSecurityHeaders(getAllRes);
+    assertApiHeaders(getAllRes);
     assert.equal(getAllRes.headers.get("Cache-Control"), "private, max-age=20");
     assert.equal(getDoFetchCount(), doCallsBeforeWeather + 1);
     const allSnap = (await getAllRes.json()) as WeatherSnapshot;
@@ -2446,7 +2926,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       malformedPostRes.headers.get("Access-Control-Allow-Origin"),
       null,
     );
-    assertSecurityHeaders(malformedPostRes);
+    assertApiHeaders(malformedPostRes);
     const malformedGetRes = await worker.fetch(
       new Request("https://embercline.test/api/v1/weather", {
         headers: { "CF-Connecting-IP": "2001:db8::bad::1" },
@@ -2458,7 +2938,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       malformedGetRes.headers.get("Access-Control-Allow-Origin"),
       "*",
     );
-    assertSecurityHeaders(malformedGetRes);
+    assertApiHeaders(malformedGetRes);
     assert.equal(getDoFetchCount(), malformedIpDoBefore);
 
     // Rate limits: consume limit - 1 on the shared limiter with the worker's scope and client key,
@@ -2469,15 +2949,39 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       limit: number,
       ipAt: (i: number) => string,
     ) => {
-      for (let i = 0; i < limit - 1; i += 1) {
-        const check = await limiter.check(
-          scope,
-          normalizeClientIp(ipAt(i)),
-          limit,
-          clockMs,
-        );
-        assert.equal(check.allowed, true);
+      // Every request has the same scope and client key, so the same bytes are hashed only once
+      const { subtle } = crypto;
+      const digests = new Map<string, Promise<ArrayBuffer>>();
+      Object.defineProperty(subtle, "digest", {
+        configurable: true,
+        value: (algorithm: string, data: Uint8Array<ArrayBuffer>) => {
+          const key = `${algorithm}:${Buffer.from(data).toString("latin1")}`;
+          let digest = digests.get(key);
+          if (digest === undefined) {
+            digest = SubtleCrypto.prototype.digest.call(
+              subtle,
+              algorithm,
+              data,
+            );
+            digests.set(key, digest);
+          }
+          return digest;
+        },
+      });
+      try {
+        for (let i = 0; i < limit - 1; i += 1) {
+          const check = await limiter.check(
+            scope,
+            normalizeClientIp(ipAt(i)),
+            limit,
+            clockMs,
+          );
+          assert.equal(check.allowed, true);
+        }
+      } finally {
+        Reflect.deleteProperty(subtle, "digest");
       }
+      assert.equal(digests.size, 1);
     };
     const postFrom = (ip: string) =>
       worker.fetch(
@@ -2508,7 +3012,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     );
     assert.equal(ipv6Blocked.status, 429);
     assert.equal(ipv6Blocked.headers.get("Access-Control-Allow-Origin"), null);
-    assertSecurityHeaders(ipv6Blocked);
+    assertApiHeaders(ipv6Blocked);
     assert.equal(getDoFetchCount(), ipv6DoBefore + 1);
 
     // Distinct IPv4-mapped IPv6 addresses do NOT collide in the same bucket
@@ -2547,12 +3051,8 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     );
     assert.equal(rlBlockedRes.status, 429);
     assert.equal(rlBlockedRes.headers.get("Access-Control-Allow-Origin"), "*");
-    assert.equal(
-      rlBlockedRes.headers.get("Access-Control-Expose-Headers"),
-      "Retry-After",
-    );
     assert.equal(rlBlockedRes.headers.get("Cache-Control"), "no-store");
-    assertSecurityHeaders(rlBlockedRes);
+    assertApiHeaders(rlBlockedRes);
     const retryAfterHeader = Number(rlBlockedRes.headers.get("Retry-After"));
     assert.ok(Number.isInteger(retryAfterHeader) && retryAfterHeader >= 1);
     const rlBody = (await rlBlockedRes.json()) as {
@@ -2679,7 +3179,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
         trippedPost.headers.get("Access-Control-Allow-Origin"),
         null,
       );
-      assertSecurityHeaders(trippedPost);
+      assertApiHeaders(trippedPost);
       assert.equal(
         ((await trippedPost.json()) as { error: string }).error,
         "circuit_breaker_open",
@@ -2710,7 +3210,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
         getMissDuringTrip.headers.get("Access-Control-Allow-Origin"),
         "*",
       );
-      assertSecurityHeaders(getMissDuringTrip);
+      assertApiHeaders(getMissDuringTrip);
       const missSnap = (await getMissDuringTrip.json()) as WeatherSnapshot;
       assert.equal(missSnap.total_samples, 1);
       assert.equal(getCbDoCount(), doCountAfterTrip + 1);
@@ -2973,12 +3473,13 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       // 65th model, 33rd route, 1,025th key of a minute: accepted = total + evicted, whatever the filters
       const fullRing = (
         size: number,
-        fieldsAt: (i: number) => Record<string, unknown>,
+        fieldsAt: (i: number) => Partial<NormalizedObservation>,
         spread: number,
       ) => {
         const slots = createEmptyRingSlots();
+        const base = obs({});
         for (let i = 0; i < size; i += 1) {
-          const item = obs(fieldsAt(i));
+          const item = { ...base, ...fieldsAt(i) };
           const slotMinute = minute - (i % spread);
           const index = slotMinute % RING_SLOT_COUNT;
           slots[index] ??= {
@@ -2998,7 +3499,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
             1024,
             (i) => ({
               model: `m-${i % 32}`,
-              route: `r-${Math.floor(i / 32)}`,
+              gap_minute: Math.floor(i / 32),
             }),
             1,
           ),
@@ -3008,7 +3509,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       const newKeys = [
         { model: "new-model" },
         { route: "new-route" },
-        { model: "m-0", route: "r-0", gap_seconds: 600 },
+        { model: "m-0", gap_seconds: 2400 },
       ];
       for (const [i, [slots, seeded]] of evictionCases.entries()) {
         recordRingObservation(slots, obs(newKeys[i] ?? {}), second);
@@ -3065,7 +3566,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
         });
         Object.defineProperty(req, "cf", { value: { continent } });
         const res = await dryWorker.fetch(req, dryEnv);
-        assertSecurityHeaders(res);
+        assertApiHeaders(res);
         assert.equal(res.headers.get("Cache-Control"), "no-store");
         return res;
       };
@@ -3083,18 +3584,18 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
           model: "gpt-5",
           route: "agy-cli",
           gap_seconds: 3600,
-          previous_total_input_tokens: 1000,
-          total_input_tokens: 3000,
-          cache_read_tokens: 500,
+          previous_total_input_tokens: 10_000,
+          total_input_tokens: 30_000,
+          cache_read_tokens: 5000,
         },
       };
       const batch = {
         observations: [0, 59, 60, 3599, 3600].map((gap_seconds, i) => ({
           model: `gap-model-${i}`,
           gap_seconds,
-          previous_total_input_tokens: 1000,
-          total_input_tokens: 3000,
-          cache_read_tokens: 500 + (i % 2),
+          previous_total_input_tokens: 4101,
+          total_input_tokens: 30_000,
+          cache_read_tokens: 2050 + (i % 2),
         })),
       };
       const singleDry = await postOk({ ...single, dry_run: true });
@@ -3171,6 +3672,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       const snapshot = queried.snapshot;
       assert.ok(snapshot);
       assert.equal(snapshot.total_samples, 6);
+      assert.equal(snapshot.gap_hit_rate, null);
       assert.equal(snapshot.available_models.includes("unseen"), false);
       for (const item of batchDry.interpreted) {
         const series: WeatherSeries | undefined = snapshot.series.find(
@@ -3213,6 +3715,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       const fromRecorded = (await postOk(gapQuery)).snapshot;
       assert.ok(fromRecorded);
       assert.equal(fromRecorded.total_samples, 2);
+      assert.equal(typeof fromRecorded.gap_hit_rate, "number");
       assert.deepEqual(fromRecorded.filters.gap_bucket_seconds, [0, 300]);
       cacheStore.clear();
       const getWeather = (search: string, continent = "AS") => {
@@ -3358,7 +3861,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
     assert.equal(worker500.status, 500);
     assert.equal(worker500.headers.get("Cache-Control"), "no-store");
     assert.equal(worker500.headers.get("Access-Control-Allow-Origin"), "*");
-    assertSecurityHeaders(worker500);
+    assertApiHeaders(worker500);
     assert.deepEqual(await worker500.json(), {
       error: "internal_error",
       message: "Internal server error",
@@ -3407,8 +3910,8 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
           step_index: step,
           created_at: iso(nowSec - (70 - step) * 10),
           model: "gpt-5-high",
-          input_tokens: step === 1 ? 1000 : 200,
-          cache_read_tokens: step === 1 ? 0 : 800,
+          input_tokens: step === 1 ? 10_000 : 2000,
+          cache_read_tokens: step === 1 ? 0 : 8000,
         }),
       );
     }
@@ -3479,6 +3982,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
         options: {
           envOverrides?: Record<string, string | undefined>;
           input?: string;
+          onError?: (err: Error) => void;
         } = {},
       ) => {
         const savedEnv = new Map<string, string | undefined>();
@@ -3519,7 +4023,12 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
           });
         }
         try {
-          await runMain(cliArgs);
+          await runMain(cliArgs).catch((err: Error) => {
+            if (options.onError === undefined) {
+              throw err;
+            }
+            options.onError(err);
+          });
           return {
             stdout,
             stderr,
@@ -3599,6 +4108,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
           transcriptPath,
           conversationId: null,
           validatedQuery: validateWeatherQueryParams({ model: "gpt-5" }),
+          onResponse: () => {},
         });
         assert.equal(receivedRequests.length, reqCountBeforeDefault + 2);
         const defChunk1 = receivedRequests[reqCountBeforeDefault]?.body;
@@ -3627,6 +4137,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
               transcriptPath,
               conversationId: null,
               validatedQuery: {},
+              onResponse: () => {},
             }),
         ]) {
           rmSync(join(tmpRoot, "held-state"), { recursive: true, force: true });
@@ -3746,19 +4257,19 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
           "--gap",
           "3600",
           "--previous-total-input-tokens",
-          "1000",
+          "4101",
           "--total-input-tokens",
-          "3000",
+          "30000",
           "--cache-read-tokens",
-          "500",
+          "5000",
         ]),
       );
       assert.deepEqual(recTokensObs, {
         model: "gpt-5",
         gap_seconds: 3600,
-        previous_total_input_tokens: 1000,
-        total_input_tokens: 3000,
-        cache_read_tokens: 500,
+        previous_total_input_tokens: 4101,
+        total_input_tokens: 30_000,
+        cache_read_tokens: 5000,
       });
 
       // --record --test-send posts dry_run synchronously and prints the response
@@ -3945,11 +4456,11 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       });
       const requestsBeforeBadTokens = totalRequests;
       for (const [previous, total, read, message] of [
-        ["0", "9", "0", /--previous-total-input-tokens must be >= 1/],
-        ["9", "8", "0", /--total-input-tokens must be >= 9 \(got 8\)/],
-        ["9", "-1", "0", /Invalid integer for --total-input-tokens/],
-        ["9", "9", "-1", /Invalid integer for --cache-read-tokens/],
-        ["9", "10", "11", /--cache-read-tokens must be <= 10 \(got 11\)/],
+        ["4100", "9000", "0", /--previous-total-input-tokens must be >= 4101/],
+        ["9000", "8000", "0", /--total-input-tokens must be >= 9000 /],
+        ["9000", "-1", "0", /Invalid integer for --total-input-tokens/],
+        ["9000", "9000", "-1", /Invalid integer for --cache-read-tokens/],
+        ["9000", "9500", "9501", /--cache-read-tokens must be <= 9500 /],
       ] as const) {
         for (const extra of [[], ["--test-send"], ["--detach"]]) {
           await assert.rejects(
@@ -4005,6 +4516,264 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
         );
       }
       assert.equal(receivedRequests.length, countBeforeBadTestSend);
+
+      // --record --conversation compares each turn with the last one of the same name
+      {
+        const dir = join(tmpRoot, "conversation-home");
+        const file = join(dir, "record-conversations.json");
+        const status = join(dir, "record-status.json");
+        const convState = join(dir, "state.json");
+        const name = "secret name";
+        const digest = createHash("sha256").update(name).digest("hex");
+        const turnArgs = (
+          model: string,
+          total: number,
+          conversation = name,
+        ) => [
+          "--record",
+          "--conversation",
+          conversation,
+          "--model",
+          model,
+          "--total-input-tokens",
+          String(total),
+          "--cache-read-tokens",
+          "1",
+        ];
+        const at = (
+          nowEpoch: number,
+          total: number,
+          { model = "gpt-5-high", conversation = name, testSend = false } = {},
+        ) =>
+          recordConversationTurn({
+            turn: buildConversationTurn(
+              parseArgs(turnArgs(model, total, conversation)),
+            ),
+            endpointUrl: baseUrl,
+            statePath: convState,
+            testSend,
+            nowEpoch,
+          });
+        const skipped = (reason: string) => ({ skipped: true, reason });
+        const stored = () => JSON.parse(readFileSync(file, "utf8"));
+        const lastBody = () => receivedRequests.at(-1)?.body;
+        const sentBody = (gap: number, previous: number, total: number) => ({
+          observation: {
+            model: "gpt-5",
+            gap_seconds: gap,
+            previous_total_input_tokens: previous,
+            total_input_tokens: total,
+            cache_read_tokens: 1,
+          },
+        });
+
+        // Rejected arguments neither send nor write
+        const requestsBefore = totalRequests;
+        for (const [bad, message] of [
+          [[...turnArgs("gpt-5", 9), "--gap", "1"], /Cannot combine/],
+          [
+            [...turnArgs("gpt-5", 9), "--previous-total-input-tokens", "9"],
+            /Cannot combine/,
+          ],
+          [[...turnArgs("gpt-5", 9), "--hit"], /Cannot combine/],
+          [[...turnArgs("gpt-5", 9), "--miss"], /Cannot combine/],
+          [turnArgs("gpt-5", 9, ""), /non-empty name/],
+          [turnArgs("gpt-5", 0), /--total-input-tokens must be >= 1/],
+          [turnArgs("gpt-5", 9).slice(0, -2), /requires --total-input-tokens/],
+          [["--read-only", "--conversation", "x"], /only supported with/],
+        ] as Array<[string[], RegExp]>) {
+          await assert.rejects(
+            runMainInProcess([...bad, "--url", baseUrl], {
+              envOverrides: { EMBERCLINE_STATE_FILE: convState },
+            }),
+            message,
+          );
+        }
+        for (const taken of [
+          "Record-Conversations.json",
+          "record-conversations.json.lock",
+        ]) {
+          await assert.rejects(
+            runMainInProcess([...turnArgs("gpt-5", 9), "--url", baseUrl], {
+              envOverrides: { EMBERCLINE_STATE_FILE: join(dir, taken) },
+            }),
+            /must not be named/,
+          );
+        }
+        assert.equal(totalRequests, requestsBefore);
+        assert.equal(existsSync(dir), false);
+
+        mkdirSync(dir);
+        writeFileSync(convState, "untouched");
+        const t = nowSec;
+        assert.deepEqual(await at(t, 5000), skipped("first_turn"));
+        assert.deepEqual(stored(), {
+          version: 1,
+          conversations: {
+            [`live:${digest}`]: {
+              last_epoch: t,
+              last_model: "gpt-5-high",
+              last_total_tokens: 5000,
+              updated_epoch: t,
+            },
+          },
+        });
+        assert.equal(statSync(file).mode & 0o777, 0o600);
+
+        // The last turn is removed and the lock released before the POST
+        onPost = () => {
+          assert.deepEqual(stored().conversations, {});
+          assert.equal(existsSync(`${file}.lock`), false);
+        };
+        try {
+          assert.equal(
+            (await at(t + 7, 6000, { model: " GPT-5-High " })).accepted,
+            true,
+          );
+        } finally {
+          onPost = null;
+        }
+        assert.deepEqual(lastBody(), sentBody(7, 5000, 6000));
+        const sentRecord = JSON.parse(readFileSync(status, "utf8"));
+        assert.equal(sentRecord.last_record.result, "ok");
+
+        for (const [epoch, total, model, reason] of [
+          [t + 10, 7000, "gpt-6-high", "model_mismatch"],
+          [t + 20, 8000, "gpt-6-low", "model_mismatch"],
+          [t + 30, 7999, "gpt-6-low", "input_tokens_decreased"],
+        ] as const) {
+          assert.deepEqual(await at(epoch, total, { model }), skipped(reason));
+        }
+        assert.equal(
+          (await at(t + 41, 8500, { model: "gpt-6-low" })).accepted,
+          true,
+        );
+        assert.deepEqual(lastBody(), {
+          observation: {
+            ...sentBody(11, 7999, 8500).observation,
+            model: "gpt-6",
+          },
+        });
+
+        // Skipped turns are saved without the reason and keep ok_epoch
+        const late = t + 41 + 3601;
+        const model = "gpt-6-low";
+        assert.deepEqual(
+          await at(late, 4100, { model }),
+          skipped("first_turn"),
+        );
+        assert.deepEqual(JSON.parse(readFileSync(status, "utf8")), {
+          version: 1,
+          last_record: {
+            attempted_epoch: late,
+            ok_epoch: t + 41,
+            result: "skipped",
+            http_status: null,
+            sent_count: 0,
+          },
+        });
+        const shown = await runMainInProcess(["--status"], {
+          envOverrides: {
+            ...recordEnv,
+            EMBERCLINE_STATE_FILE: join(dir, "none"),
+          },
+        });
+        assert.equal(JSON.parse(shown.stdout).last_record.result, "skipped");
+        assert.deepEqual(
+          await at(late + 1, 5000, { model }),
+          skipped("input_too_short"),
+        );
+        // A turn from the future is forgotten
+        assert.deepEqual(
+          await at(late, 5000, { model }),
+          skipped("gap_out_of_range"),
+        );
+        assert.deepEqual(stored().conversations, {});
+
+        // A failed send leaves no turn to compare with
+        await at(late, 5000);
+        rejectWith = () => new Response("", { status: 503 });
+        try {
+          await assert.rejects(at(late + 1, 5000), /failed with HTTP 503$/);
+        } finally {
+          rejectWith = null;
+        }
+        assert.deepEqual(await at(late + 2, 5100), skipped("first_turn"));
+        await at(late + 5, 5200);
+        assert.deepEqual(lastBody(), sentBody(3, 5100, 5200));
+
+        // A turn recorded during the POST is not replaced by the older one
+        let during: Promise<unknown> | null = null;
+        onPost = () => {
+          onPost = null;
+          during = at(late + 8, 5400);
+        };
+        await at(late + 7, 5300);
+        assert.deepEqual(await during, skipped("first_turn"));
+        assert.equal(
+          stored().conversations[`live:${digest}`].last_epoch,
+          late + 8,
+        );
+
+        // --test-send has its own turns and leaves the others and the result alone
+        const live = stored().conversations;
+        const statusBefore = readFileSync(status, "utf8");
+        const test = { testSend: true };
+        assert.deepEqual(await at(late + 9, 5000, test), skipped("first_turn"));
+        await at(late + 10, 5000, test);
+        assert.deepEqual(lastBody(), {
+          ...sentBody(1, 5000, 5000),
+          dry_run: true,
+        });
+        assert.deepEqual(
+          await at(late + 11, 5000, { ...test, model: "gpt-6" }),
+          skipped("model_mismatch"),
+        );
+        const { [`test:${digest}`]: testTurn, ...others } =
+          stored().conversations;
+        assert.equal(testTurn.last_model, "gpt-6");
+        assert.deepEqual(others, live);
+        assert.equal(readFileSync(status, "utf8"), statusBefore);
+
+        // Every write removes the turns of the other conversations after 60 minutes
+        await at(late + 11 + 3600, 5000, { conversation: "b" });
+        assert.equal(Object.keys(stored().conversations).length, 2);
+        await at(late + 12 + 3600, 5000, { conversation: "b" });
+        assert.equal(Object.keys(stored().conversations).length, 1);
+
+        // Invalid contents are replaced; a file that cannot be read stops the run before sending
+        const cli = () =>
+          runMainInProcess([...turnArgs("gpt-5", 5000), "--url", baseUrl], {
+            envOverrides: { EMBERCLINE_STATE_FILE: convState },
+          });
+        for (const invalid of [
+          "{",
+          '{"version":1,"conversations":{"x":{}}}',
+          JSON.stringify({
+            version: 1,
+            conversations: { [`live:${digest}`]: { ...testTurn, name } },
+          }),
+        ]) {
+          writeFileSync(file, invalid);
+          const recreated = await cli();
+          assert.deepEqual(JSON.parse(recreated.stdout), skipped("first_turn"));
+          assert.match(
+            recreated.stderr,
+            /^embercline-hook: recreated [^\n]+ because its contents were not valid\n$/,
+          );
+        }
+        rmSync(file);
+        mkdirSync(file);
+        const beforeUnreadable = totalRequests;
+        await assert.rejects(cli(), /Cannot read record conversations file/);
+        assert.equal(totalRequests, beforeUnreadable);
+        assert.equal(readFileSync(convState, "utf8"), "untouched");
+        assert.deepEqual(readdirSync(dir).sort(), [
+          "record-conversations.json",
+          "record-status.json",
+          "state.json",
+        ]);
+      }
 
       // --gap outside --record is a query filter: same condition via POST query (unsent > 0), GET (unsent = 0), and --read-only
       const gapEnv = {
@@ -4119,28 +4888,39 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       };
       const sendArgs = ["--send", "--transcript", transcriptPath];
       try {
-        for (const cliArgs of [
-          testSendArgs,
-          testSendArgs.slice(0, -1),
-          [transcriptPath, "--url", baseUrl],
-          [...sendArgs, "--url", baseUrl],
-        ]) {
-          for (const [respond, message] of [
-            [() => Response.json(rejection(5), { status: 400 }), printed(5)],
-            [() => Response.json(rejection(7), { status: 400 }), printed(7)],
-            [() => new Response("<html>", { status: 400 }), statusLine],
-            [
-              () =>
-                Response.json({ message: "x", errors: [1] }, { status: 400 }),
-              statusLine,
-            ],
-          ] as Array<[() => Response, string]>) {
-            rejectWith = respond;
-            await assert.rejects(
-              runMainInProcess(cliArgs, { envOverrides: rejectedEnv }),
-              { message },
-            );
-          }
+        // Every mode prints through the same function, so one of them covers the other bodies
+        for (const [cliArgs, respond, message] of [
+          ...[
+            testSendArgs,
+            testSendArgs.slice(0, -1),
+            [transcriptPath, "--url", baseUrl],
+            [...sendArgs, "--url", baseUrl],
+          ].map((args) => [
+            args,
+            () => Response.json(rejection(7), { status: 400 }),
+            printed(7),
+          ]),
+          [
+            testSendArgs,
+            () => Response.json(rejection(5), { status: 400 }),
+            printed(5),
+          ],
+          [
+            testSendArgs,
+            () => new Response("<html>", { status: 400 }),
+            statusLine,
+          ],
+          [
+            testSendArgs,
+            () => Response.json({ message: "x", errors: [1] }, { status: 400 }),
+            statusLine,
+          ],
+        ] as Array<[string[], () => Response, string]>) {
+          rejectWith = respond;
+          await assert.rejects(
+            runMainInProcess(cliArgs, { envOverrides: rejectedEnv }),
+            { message },
+          );
         }
       } finally {
         rejectWith = null;
@@ -4151,20 +4931,145 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
         rejectedState.conversations[convId]?.last_step_index ?? 1,
         1,
       );
-      const mockFetch = `globalThis.fetch = async () => Response.json(${JSON.stringify(rejection(7))}, { status: 400 });`;
-      const rejectedRun = spawnSync(
-        process.execPath,
-        [
-          "--import",
-          `data:text/javascript,${encodeURIComponent(mockFetch)}`,
-          join(import.meta.dirname, "../client/embercline-hook.mjs"),
-          ...testSendArgs,
-        ],
-        { encoding: "utf8" },
-      );
+      rejectWith = () => Response.json(rejection(7), { status: 400 });
+      const rejectedRun = await runEntry(
+        join(import.meta.dirname, "../client/embercline-hook.mjs"),
+        testSendArgs,
+        { ...process.env },
+        { exits: true },
+      ).finally(() => {
+        rejectWith = null;
+      });
       assert.equal(rejectedRun.status, 1);
       assert.equal(rejectedRun.stdout, "");
       assert.equal(rejectedRun.stderr, `embercline-hook: ${printed(7)}\n`);
+
+      // A server with another client version: one update line on stderr, stdout unchanged
+      assert.equal(CLIENT_VERSION, packageJson.version);
+      assert.equal(CLIENT_VERSION_HEADER, "X-Embercline-Client-Version");
+      assert.equal(
+        (await runMainInProcess(["--version"])).stdout,
+        `${packageJson.version}\n`,
+      );
+      {
+        const updateHome = join(tmpRoot, "update-home");
+        mkdirSync(updateHome);
+        const updateUrl = `${baseUrl}/it's`;
+        const configPath = join(updateHome, "config.json");
+        const hooksPath = join(updateHome, "hooks.json");
+        const sender = ["--transcript", transcriptPath, "--url", updateUrl];
+        const record = [...testSendArgs.slice(0, -2), updateUrl];
+        const manualModes = [
+          ["--read-only", "--url", updateUrl],
+          sender,
+          record,
+          [...record, "--test-send"],
+        ];
+        const mockFetch = globalThis.fetch;
+        let reply: { status: number; version: string | null; body: BodyInit };
+        let runs = 0;
+        const run = async (
+          cliArgs: string[],
+          status: number,
+          version: string | null,
+          body: BodyInit = JSON.stringify({
+            error: "invalid_request",
+            message: "unknown\u001b \u202eparameter",
+            snapshot: {},
+          }),
+        ) => {
+          reply = { status, version, body };
+          const env = {
+            AGY_HOME_DIR: tmpRoot,
+            AGY_HOOKS_FILE: hooksPath,
+            EMBERCLINE_CONFIG_FILE: configPath,
+            EMBERCLINE_STATE_FILE: join(updateHome, `${runs++}`, "state.json"),
+          };
+          let error = "";
+          const { stdout, stderr } = await runMainInProcess(cliArgs, {
+            envOverrides: env,
+            onError: (err) => {
+              error = err.message;
+            },
+          });
+          assert.equal(error === "", status === 200, error);
+          return { stdout, stderr, error };
+        };
+        const other = "9.9.9";
+        const versions = `embercline-hook: this client is version ${CLIENT_VERSION}, but the server provides`;
+        const notice = `${versions} ${other}; to update: curl -fsSL '${baseUrl}/install.sh' | sh -s -- --url '${baseUrl}/it'\\''s'\n`;
+        globalThis.fetch = async () =>
+          new Response(reply.body, {
+            status: reply.status,
+            headers:
+              reply.version === null
+                ? {}
+                : { [CLIENT_VERSION_HEADER]: reply.version },
+          });
+        try {
+          for (const cliArgs of manualModes) {
+            const same = await run(cliArgs, 200, CLIENT_VERSION);
+            assert.equal(same.stderr, "");
+            const updated = await run(cliArgs, 200, other);
+            assert.equal(updated.stderr, notice);
+            assert.equal(updated.stdout, same.stdout);
+            const rejected = await run(cliArgs, 400, other);
+            assert.equal(rejected.stderr, notice);
+            assert.equal(rejected.stdout, "");
+          }
+          const [readOnly = []] = manualModes;
+          assert.equal((await run(readOnly, 200, null)).stderr, "");
+          assert.equal(
+            (await run(["--send", ...sender], 200, other)).stderr,
+            "",
+          );
+
+          // A failed GET prints the message of an { error, message } body after the status line
+          const getLine = `GET ${updateUrl}/api/v1/weather failed with HTTP`;
+          for (const [status, body, printed] of [
+            [400, undefined, "\n  unknown\uFFFD \uFFFDparameter"],
+            [503, '{"error":"e","message":"m"}', "\n  m"],
+            [400, '{"message":"m"}', ""],
+            [502, "<html>", ""],
+            [500, "", ""],
+          ] as Array<[number, string | undefined, string]>) {
+            assert.equal(
+              (await run(readOnly, status, null, body)).error,
+              `${getLine} ${status}${printed}`,
+            );
+          }
+
+          // With a config file, the command keeps its URL and a left out Stop hook
+          const saved = "http://localhost:1/saved";
+          const savedCommand = `curl -fsSL 'http://localhost:1/install.sh' | sh -s -- --url '${saved}'`;
+          writeFileSync(configPath, JSON.stringify({ url: saved }));
+          const long = `9\u009b${"9".repeat(60)}`;
+          assert.equal(
+            (await run(readOnly, 200, long)).stderr,
+            `${versions} 9\uFFFD${"9".repeat(30)}; to update: ${savedCommand} --no-hook\n`,
+          );
+          writeFileSync(
+            hooksPath,
+            JSON.stringify({ embercline: { Stop: [{ command: "x" }] } }),
+          );
+          assert.equal(
+            (await run(readOnly, 200, other)).stderr,
+            `${versions} ${other}; to update: ${savedCommand}\n`,
+          );
+          writeFileSync(hooksPath, "{not-json");
+          assert.equal(
+            (await run(readOnly, 200, other)).stderr,
+            `${versions} ${other}; could not check whether the Stop hook is registered, so add --no-hook to the update command to keep automatic sending off: ${savedCommand}\n`,
+          );
+          writeFileSync(configPath, "{not-json");
+          assert.equal(
+            (await run(readOnly, 200, other)).stderr,
+            `${versions} ${other}; no update command is shown because ${configPath} could not be read or has no valid server URL\n`,
+          );
+        } finally {
+          globalThis.fetch = mockFetch;
+        }
+      }
 
       // --record fail-fast cases (validated in-process for speed, 0 HTTP requests)
       const countBeforeBadRecord = receivedRequests.length;
@@ -4265,7 +5170,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       await assert.rejects(() =>
         postRecordObservation(baseUrl, recHitObs, false, () => {}),
       );
-      await assert.rejects(() => fetchWeatherSnapshot(baseUrl, {}));
+      await assert.rejects(() => fetchWeatherSnapshot(baseUrl, {}, () => {}));
       redirectMode = false;
 
       // 6. --hook always emits {}\n and exits 0 under missing config, corrupt config, invalid stdin, and >64 KiB stdin
@@ -4422,7 +5327,9 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
           assert.equal(stdout.includes(secret), false, secret);
         }
         const { last_send, recent, ...rest } = JSON.parse(stdout);
+        assert.equal(Object.keys(JSON.parse(stdout))[0], "client_version");
         assert.deepEqual(rest, {
+          client_version: packageJson.version,
           endpoint_url: baseUrl,
           stop_hook_registered: false,
           last_record: null,
@@ -4519,8 +5426,10 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
         await assert.rejects(runMainInProcess(["--status", ...extra]));
       }
       const hookHelp = (await runMainInProcess(["--help"])).stdout;
-      assert.match(hookHelp, /--status +Prints endpoint, Stop hook registr/);
       assert.match(hookHelp, /sent_steps: /);
+      assert.match(hookHelp, /--previous-total-input-tokens .*at least 4101 /);
+      assert.match(hookHelp, /--version +Prints the version of this client/);
+      assert.match(hookHelp, /--status +Prints client_version /);
 
       // 9b. Reading back to the cursor: long turns, read limit, broken rows, settings change, 65+ conversations
       {
@@ -4536,8 +5445,8 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
             step_index: step,
             created_at: iso(nowSec - ago),
             model: "gpt-5-high",
-            input_tokens: 200,
-            cache_read_tokens: 800,
+            input_tokens: 2000,
+            cache_read_tokens: 8000,
             ...extra,
           })}\n`;
         const filler = (bytes: number) =>
@@ -4620,7 +5529,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
           last_step_index: 2,
           last_epoch: nowSec - 990,
           last_model: "gpt-5-high",
-          last_total_tokens: 1000,
+          last_total_tokens: 10_000,
         };
         const scanOptions = { cursor, nowEpoch: nowSec };
         const bytesReadAfter = (historyBytes: number) => {
@@ -4642,7 +5551,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
             ...limited,
             responses: [
               ...limited.responses,
-              makeResponse(6, nowSec - 670, "gpt-5-high", 200, 800),
+              makeResponse(6, nowSec - 670, "gpt-5-high", 2000, 8000),
             ],
           },
           {
@@ -4674,7 +5583,7 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
           [kept3, [], 3], // nothing new: the cursor moves back to the last response
           [kept3 + row(4, 600), [380], 4],
           [kept3 + row(4, 500), [480], 4], // same step, newer time
-          [kept3 + row(4, 500, { input_tokens: 300 }), [], 4], // same step and time
+          [kept3 + row(4, 500, { input_tokens: 3000 }), [], 4], // same step and time
           [kept3 + row(4, 490) + row(5, 480), [490, 10], 5], // grown past the cursor
         ] as Array<[string, number[], number]>) {
           writeFileSync(longPath, text, "utf8");
@@ -4793,8 +5702,8 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
                     step_index: i + 1,
                     created_at: iso(installedAt + offset),
                     model: "gpt-5-high",
-                    input_tokens: 200,
-                    cache_read_tokens: 800,
+                    input_tokens: 2000,
+                    cache_read_tokens: 8000,
                   })}\n`,
               )
               .join(""),
@@ -4822,15 +5731,28 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
         assert.equal(statSync(join(home, "new")).mode & 0o777, 0o700);
         assert.equal(statSync(newState).mode & 0o777, 0o600);
 
-        const sendArgs = ["--send", "--transcript", transcript];
-        for (const [i, [content, args]] of (
-          [
-            [{ ...emptyState, last_send: undefined }, sendArgs],
-            [{ ...emptyState, installed_epoch: undefined }, []],
-            ["{", sendArgs],
-          ] as Array<[unknown, string[]]>
-        ).entries()) {
+        // Every invalid state becomes the same bytes, so what is sent from them is checked once per mode
+        const recreated = [
+          JSON.stringify({ ...emptyState, last_send: undefined }),
+          JSON.stringify({ ...emptyState, installed_epoch: undefined }),
+          "{",
+        ].map((content, i) => {
           const file = join(home, `state-${i}.json`);
+          writeFileSync(file, content, "utf8");
+          assert.equal(install(file), "recreated");
+          assert.deepEqual(readState(file), emptyState);
+          assert.equal(statSync(file).mode & 0o777, 0o600);
+          return file;
+        }) as [string, string, string];
+        assert.deepEqual(
+          recreated.map((file) => readFileSync(file, "utf8")),
+          Array(3).fill(readFileSync(recreated[0], "utf8")),
+        );
+        for (const [i, args] of [
+          ["--send", "--transcript", transcript],
+          [],
+        ].entries()) {
+          const file = recreated[i] ?? assert.fail();
           const env = { AGY_HOME_DIR: home, EMBERCLINE_STATE_FILE: file };
           const run = async (cliArgs: string[]) =>
             (await runMainInProcess(cliArgs, { envOverrides: env })).stdout;
@@ -4847,13 +5769,6 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
               )
               .map((o) => o.gap_seconds);
           };
-          writeFileSync(
-            file,
-            typeof content === "string" ? content : JSON.stringify(content),
-            "utf8",
-          );
-          assert.equal(install(file), "recreated");
-          assert.deepEqual(readState(file), emptyState);
 
           turns(-20, -10, -1, 0);
           const { recent } = JSON.parse(await run(["--status"]));
@@ -4984,8 +5899,8 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
               step_index: i + 1,
               created_at: iso(installedAt + offset),
               model: "gpt-5-high",
-              input_tokens: 200,
-              cache_read_tokens: 800,
+              input_tokens: 2000,
+              cache_read_tokens: 8000,
             }),
           ),
           nowSec - 5,
@@ -5043,6 +5958,170 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
         }
       }
 
+      // 9e. --send delivers what other conversations could not send, stops at the first failure other than
+      // HTTP 400, and includes a transcript outside brain/ once
+      {
+        const home = join(tmpRoot, "all-pending-home");
+        const stateFile = join(home, "state.json");
+        const env = {
+          AGY_HOME_DIR: home,
+          EMBERCLINE_STATE_FILE: stateFile,
+          ANTIGRAVITY_CONVERSATION_ID: undefined,
+        };
+        const idOf = (name: string) =>
+          `55555555-2222-3333-4444-${name.repeat(12)}`;
+        // Each conversation is recognized by the gap of its only observation
+        const writeConv = (name: string, gap: number, dir?: string) => {
+          const logs =
+            dir ??
+            join(
+              home,
+              ".gemini/antigravity-cli/brain",
+              idOf(name),
+              ".system_generated/logs",
+            );
+          mkdirSync(logs, { recursive: true });
+          const file = join(logs, "transcript.jsonl");
+          const lines = [100 + gap, 100].map((ago, i) =>
+            JSON.stringify({
+              type: "PLANNER_RESPONSE",
+              step_index: i + 1,
+              created_at: iso(nowSec - ago),
+              model: "gpt-5-high",
+              input_tokens: 2000,
+              cache_read_tokens: 8000,
+            }),
+          );
+          writeFileSync(file, `${lines.join("\n")}\n`, "utf8");
+          utimesSync(file, nowSec - 100 + gap, nowSec - 100 + gap);
+          return file;
+        };
+        const run = async (cliArgs: string[]) => {
+          const before = receivedRequests.length;
+          const requestsBefore = totalRequests;
+          const error = await runMainInProcess([...cliArgs, "--url", baseUrl], {
+            envOverrides: env,
+          }).then(
+            () => null,
+            (err: Error) => err.message,
+          );
+          return {
+            error,
+            requests: totalRequests - requestsBefore,
+            gaps: receivedRequests
+              .slice(before)
+              .flatMap(
+                (r) =>
+                  (r.body?.observations ?? []) as Array<{
+                    gap_seconds: number;
+                  }>,
+              )
+              .map((o) => o.gap_seconds),
+          };
+        };
+        const sendArgsOf = (file: string) => ["--send", "--transcript", file];
+        const send = (file: string, ...extra: string[]) =>
+          run([...sendArgsOf(file), ...extra]);
+        const pending = async () =>
+          JSON.parse(
+            (await runMainInProcess(["--status"], { envOverrides: env }))
+              .stdout,
+          ).recent.pending_observations;
+        const refuse = () => {
+          throw new TypeError("fetch failed");
+        };
+        const status = (code: number) => () =>
+          Response.json({ error: "x" }, { status: code });
+
+        try {
+          // A fails to send; the next --send, for B, delivers both
+          const fileA = writeConv("a", 11);
+          rejectWith = refuse;
+          assert.equal((await send(fileA)).requests, 1);
+          rejectWith = null;
+          assert.deepEqual((await send(writeConv("b", 22))).gaps, [11, 22]);
+          assert.equal(await pending(), 0);
+
+          // With C, D, and E unsent, a failure of the first POST ends the run
+          writeConv("c", 33);
+          writeConv("d", 44);
+          const fileE = writeConv("e", 55);
+          for (const [respond, httpStatus, cliArgs] of [
+            [refuse, null, sendArgsOf(fileE)],
+            [status(429), 429, sendArgsOf(fileE)],
+            [status(503), 503, sendArgsOf(fileE)],
+            [status(503), 503, []],
+          ] as Array<[() => Response, number | null, string[]]>) {
+            rejectWith = respond;
+            const failed = await run(cliArgs);
+            assert.equal(failed.requests, 1);
+            assert.equal(failed.error === null, cliArgs.length > 0);
+            const { last_send } = readState(stateFile);
+            assert.equal(last_send?.http_status, httpStatus);
+            assert.equal(last_send?.sent_count, 0);
+          }
+
+          // C is accepted before D fails: the cursor of C is saved, and E is not tried
+          let posts = 0;
+          const answerInOrder = (...responses: Array<typeof rejectWith>) => {
+            posts = 0;
+            onPost = () => {
+              rejectWith = responses[posts] ?? null;
+              posts += 1;
+            };
+          };
+          answerInOrder(null, status(503));
+          assert.deepEqual(await send(fileE), {
+            error: null,
+            requests: 2,
+            gaps: [33],
+          });
+          const partial = readState(stateFile);
+          assert.equal(partial.conversations[idOf("c")]?.last_step_index, 2);
+          assert.equal(partial.conversations[idOf("d")]?.last_step_index, 1);
+          assert.equal(partial.conversations[idOf("e")], undefined);
+          assert.equal(partial.last_send?.http_status, 503);
+          assert.equal(partial.last_send?.sent_count, 1);
+
+          // HTTP 400 for D does not keep E from being sent, and is still reported
+          answerInOrder(status(400));
+          assert.deepEqual(await send(fileE), {
+            error: statusLine,
+            requests: 2,
+            gaps: [55],
+          });
+          assert.equal(readState(stateFile).last_send?.result, "ok");
+          onPost = null;
+          rejectWith = null;
+
+          // F, outside brain/, is sent once, with the others
+          const fileF = writeConv("f", 66, join(home, "elsewhere"));
+          const idArgs = (name: string) => ["--conversation-id", idOf(name)];
+          assert.deepEqual((await send(fileF, ...idArgs("f"))).gaps, [44, 66]);
+          assert.equal((await send(fileF, ...idArgs("f"))).requests, 0);
+
+          // A path in brain/ is one conversation however it is written
+          const file1 = writeConv("1", 77);
+          const indirect = `${dirname(file1)}/../logs/transcript.jsonl`;
+          assert.deepEqual((await send(indirect, ...idArgs("2"))).gaps, [77]);
+          assert.equal((await send(file1)).requests, 0);
+
+          // A given transcript that is missing or has no conversation ID fails after the others are sent
+          for (const [name, gap, extra, message] of [
+            ["3", 88, idArgs("4"), /ENOENT/],
+            ["5", 99, [], /Cannot resolve lowercase conversation UUID/],
+          ] as Array<[string, number, string[], RegExp]>) {
+            writeConv(name, gap);
+            const result = await send(join(home, "missing.jsonl"), ...extra);
+            assert.match(result.error ?? "", message);
+            assert.deepEqual(result.gaps, [gap]);
+          }
+        } finally {
+          onPost = null;
+          rejectWith = null;
+        }
+      }
+
       // scanTranscript rejects non-regular files
       assert.throws(
         () => scanTranscript(tmpRoot, { cursor: null, nowEpoch: nowSec }),
@@ -5056,26 +6135,25 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
 
   it("installs, reinstalls, sends, and uninstalls at overridden paths without losing other hooks or a valid state, changing a default install, or evaluating path characters", async () => {
     const root = mkdtempSync(join(tmpdir(), "embercline-install-test-"));
-    const received: { url: string | undefined; count: number }[] = [];
-    const server = createServer(async (req, res) => {
-      let body = "";
-      for await (const chunk of req) {
-        body += chunk;
-      }
-      received.push({
-        url: req.url,
-        count: JSON.parse(body).observations.length,
-      });
-      res.writeHead(200, { connection: "close" }).end("{}");
+    const installScript = join(process.cwd(), "client/install.sh");
+    const home = join(root, "home");
+    const shell = startShell({
+      cwd: root,
+      env: { PATH: process.env.PATH, HOME: home },
     });
-    try {
-      await new Promise<void>((resolve) => {
-        server.listen(0, "127.0.0.1", resolve);
+    const received: { method?: string; url: string; count: number }[] = [];
+    const realFetch = globalThis.fetch;
+    // Replaces the network, for every request of this test
+    globalThis.fetch = async (input, init) => {
+      received.push({
+        method: init?.method,
+        url: String(input),
+        count: JSON.parse(String(init?.body)).observations.length,
       });
-      const { port } = server.address() as AddressInfo;
-      const origin = `http://127.0.0.1:${port}`;
-      const shQuote = (v: string) => `'${v.replaceAll("'", "'\\''")}'`;
-      const home = join(root, "home");
+      return Response.json({});
+    };
+    try {
+      const origin = "http://127.0.0.1:8787";
       const other = join(root, "other 'place'");
       const installDir = join(
         other,
@@ -5104,16 +6182,6 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
         },
       });
 
-      const sh = (script: string, input = "") => {
-        const run = spawnSync("sh", ["-ec", script], {
-          cwd: root,
-          encoding: "utf8",
-          env: { PATH: process.env.PATH, HOME: home },
-          input,
-        });
-        assert.equal(run.status, 0, run.stderr);
-        return run.stdout;
-      };
       const snapshot = (dir: string) =>
         readdirSync(dir, { recursive: true, withFileTypes: true })
           .map((e) => ({ path: join(e.parentPath, e.name), file: e.isFile() }))
@@ -5149,39 +6217,111 @@ describe("Embercline permanent aggregation pipeline (c)", () => {
       prepareStateFile(join(home, ".local/state/embercline/state.json"));
       const homeBefore = snapshot(home);
 
-      const installer = shQuote(join(process.cwd(), "client/install.sh"));
+      const installer = shQuote(installScript);
+      // Runs the installer in the current shell; one definition serves every run in a script
+      const defineInstaller = `installer() {\n${readFileSync(installScript, "utf8")}\n}\n`;
       const install = `sh ${installer} --url ${origin}/other/`;
       const sendPaths = `EMBERCLINE_CONFIG_FILE=${shQuote(config)} EMBERCLINE_STATE_FILE=${shQuote(state)}`;
       const allPaths = `EMBERCLINE_INSTALL_DIR=${shQuote(installDir)} ${sendPaths} AGY_HOOKS_FILE=${shQuote(hooks)}`;
-      const output = sh(`${allPaths} ${install} --no-hook
-cp -p ${shQuote(state)} ${shQuote(join(kept, "first-state.json"))}
-[ ! -e ${shQuote(record)} ]
-printf %s ${shQuote(validRecord)} >${shQuote(record)}
-${allPaths} ${install}
-cp -p ${[config, hooks, state].map(shQuote).join(" ")} ${shQuote(kept)}`);
+      const fileState = (file: string) => {
+        const { ino, mode, mtimeMs } = statSync(file);
+        return { ino, mode, mtimeMs, text: readFileSync(file, "utf8") };
+      };
+      const hooksBefore = fileState(hooks);
+      const firstOutput = await shell.run(
+        `${shell.inProcess}${allPaths} ${install} --no-hook`,
+      );
+      const skippedLine =
+        "embercline-install: skipped Stop hook registration (--no-hook)";
+      assert.ok(firstOutput.includes(`\n${skippedLine}\n`), firstOutput);
+      assert.deepEqual(fileState(hooks), hooksBefore);
+      const firstState = readFileSync(state);
+      assert.equal(existsSync(record), false);
+      writeFileSync(record, validRecord);
+      const output =
+        firstOutput +
+        (await shell.run(`${shell.inProcessFiles}${allPaths} ${install}`));
       // Only the first install replaced the invalid state; the second one kept it
       assert.equal(output.match(/recreated state file/g)?.length, 1);
       // The same holds for the record status file, which the first install removed
       assert.equal(output.split(`removed ${record} because`).length, 2);
       assert.equal(readFileSync(record, "utf8"), validRecord);
-      assert.deepEqual(readJson(join(kept, "config.json")), {
+      assert.deepEqual(readJson(config), {
         url: `${origin}/other`,
       });
       const hookCommand = `${sendPaths} node ${shQuote(join(installDir, "embercline-hook.mjs"))} --hook`;
-      assert.deepEqual(readJson(join(kept, "hooks.json")), {
+      assert.deepEqual(readJson(hooks), {
         ...otherHooks,
         embercline: hookEntry(hookCommand),
       });
-      for (const name of ["config.json", "hooks.json", "state.json"]) {
-        assert.equal(statSync(join(kept, name)).mode & 0o777, 0o600);
+      for (const file of [config, hooks, state]) {
+        assert.equal(statSync(file).mode & 0o777, 0o600);
       }
-      assert.deepEqual(
-        readFileSync(join(kept, "state.json")),
-        readFileSync(join(kept, "first-state.json")),
+      assert.deepEqual(readFileSync(state), firstState);
+
+      // --no-hook removes only a registered embercline.
+      // Functions stand in for the commands that place the scripts, which are already installed.
+      const noHookDir = join(kept, "no-hook");
+      mkdirSync(noHookDir);
+      const [emptyHooks, invalidHooks, arrayHooks] = ["", "{", "[]"].map(
+        (text, i) => {
+          const file = join(noHookDir, `${i}.json`);
+          writeFileSync(file, text, { mode: 0o644 });
+          return file;
+        },
+      ) as [string, string, string];
+      const missingHooks = join(noHookDir, "missing/hooks.json");
+      const emptyBefore = fileState(emptyHooks);
+      const registered = readFileSync(hooks);
+      const noHookRuns = [hooks, missingHooks, emptyHooks].map(
+        (file) =>
+          `(${allPaths} AGY_HOOKS_FILE=${shQuote(file)}; installer --url ${origin}/other/ --no-hook) 2>&1; echo "exit $?"`,
       );
+      const noHookOutput = await shell.run(`${shell.node}${defineInstaller}
+mkdir() { :; }; chmod() { :; }; mv() { :; }; awk() { :; }
+curl() { for f; do :; done; echo x >"$f"; }
+set +e
+${noHookRuns.join("\n")}`);
+      const [removed = "", ...skipped] =
+        noHookOutput.split(/(?<=^exit \d+\n)/m);
+      const automatic = "embercline-install: observations are not sent";
+      assert.ok(
+        removed.includes(
+          `\nembercline-install: removed Stop hook from ${hooks} (--no-hook)\n${automatic}`,
+        ),
+        removed,
+      );
+      assert.ok(removed.endsWith("\nexit 0\n"), removed);
+      assert.deepEqual(readJson(hooks), otherHooks);
+      // The install has already loaded this file, so its module is not read again
+      const installedHook = await import(
+        pathToFileURL(join(installDir, "embercline-hook.mjs")).href
+      );
+      const runInstalled = (args: string[], env: NodeJS.ProcessEnv) =>
+        asNode(args, env, assert.fail, () => installedHook.runMain(args));
+      const stoppedStatus = await runInstalled(["--status"], {
+        PATH: process.env.PATH,
+        HOME: home,
+        EMBERCLINE_CONFIG_FILE: config,
+        EMBERCLINE_STATE_FILE: state,
+        AGY_HOOKS_FILE: hooks,
+      });
+      assert.equal(
+        JSON.parse(stoppedStatus.stdout).stop_hook_registered,
+        false,
+      );
+      assert.equal(skipped.length, 2);
+      for (const text of skipped) {
+        assert.ok(text.includes(`\n${skippedLine}\n${automatic}`), text);
+        assert.ok(text.endsWith("\nexit 0\n"), text);
+      }
+      assert.equal(existsSync(dirname(missingHooks)), false);
+      assert.deepEqual(fileState(emptyHooks), emptyBefore);
+
+      writeFileSync(hooks, registered);
 
       // A path override that is not absolute stops every mode before anything changes.
-      // Read into subshells of one shell to save process starts; nothing listens on port 1.
+      // Run in subshells of one shell to save process starts; nothing listens on port 1.
       const refusedUrl = "--url http://127.0.0.1:1";
       const rejected = [
         ["EMBERCLINE_INSTALL_DIR", "lib"],
@@ -5190,20 +6330,33 @@ cp -p ${[config, hooks, state].map(shQuote).join(" ")} ${shQuote(kept)}`);
         ["AGY_HOOKS_FILE", "~/a"],
       ].flatMap(([name, value]) =>
         [refusedUrl, `${refusedUrl} --no-hook`, "--uninstall"].map((args) => ({
-          run: `if (${allPaths} ${name}='${value}'; set -- ${args}; . ${installer}) 2>&1 >/dev/null; then echo accepted; fi`,
+          run: `if (${allPaths} ${name}='${value}'; installer ${args}) 2>&1 >/dev/null; then echo accepted; fi`,
           error: `embercline-install: ${name} must be an absolute path (starting with /): ${value}\n`,
         })),
       );
+      // --no-hook also refuses a hooks file that is not a JSON object.
       // Without node, or when its first script fails, the install stops with exit 1.
       // The node function prints that script instead of starting a process.
-      const stopped = (setup: string) =>
-        `set +e; (${allPaths}; ${setup}; set -- ${refusedUrl}; . ${installer}) 2>&1; echo "exit $?"`;
+      const stopped = (setup: string, option = "") =>
+        `set +e; (${allPaths}; ${setup}; installer ${refusedUrl} ${option}) 2>&1; echo "exit $?"`;
+      const refusedHooks = [
+        { file: invalidHooks, problem: "hooks file is not valid JSON" },
+        { file: arrayHooks, problem: "hooks file is not a JSON object" },
+      ];
       const installed = snapshot(root);
-      const refusals = sh(`cd ${shQuote(kept)}
+      const refusals = await shell.run(`${defineInstaller}cd ${shQuote(kept)}
 ${rejected.map((r) => r.run).join("\n")}
+${refusedHooks.map(({ file }) => stopped(`AGY_HOOKS_FILE=${shQuote(file)}\n${shell.node}:`, "--no-hook")).join("\n")}
 ${stopped("PATH=/nonexistent")}
 ${stopped(`node() { printf '%s\\n' "$2" >&2; return 1; }`)}`);
-      const expectedRefusals = `${rejected.map((r) => r.error).join("")}embercline-install: node (>= 22) is required but not found in PATH
+      const expectedRefusals = `${rejected.map((r) => r.error).join("")}${refusedHooks
+        .map(
+          ({ file, problem }) =>
+            `embercline-install: ${problem}: ${file}\nembercline-install: nothing was changed; fix the file and run the install again\nexit 1\n`,
+        )
+        .join(
+          "",
+        )}embercline-install: node (>= 22) is required but not found in PATH
 exit 1
 `;
       assert.equal(
@@ -5282,8 +6435,8 @@ exit 1
                   (installedAt + offset) * 1000,
                 ).toISOString(),
                 model: "gpt-5-high",
-                input_tokens: 200,
-                cache_read_tokens: 800,
+                input_tokens: 2000,
+                cache_read_tokens: 8000,
               })}\n`,
           )
           .join(""),
@@ -5293,21 +6446,113 @@ exit 1
         transcriptPath,
         conversationId: "11111111-2222-3333-4444-555555555555",
       });
-      assert.equal(sh(hookCommand, hookInput), "{}\n");
-      // The detached sender has finished once the result is saved and the lock is released
-      const deadline = Date.now() + 10_000;
-      while (
-        readJson(state).last_send === null ||
-        existsSync(`${state}.lock`)
-      ) {
-        assert.ok(Date.now() < deadline, "the hook did not update the state");
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
+      // A node function prints what the registered command gives it, stdin included;
+      // the installed file then runs with it, and so does the sender that it starts detached.
+      const hookCall = await shell.run(
+        `node() { IFS= read -r input || :; printf '\\0%s' "$EMBERCLINE_CONFIG_FILE" "$EMBERCLINE_STATE_FILE" "$input" "$@"; }
+printf %s ${shQuote(hookInput)} | ${hookCommand}`,
+      );
+      const [
+        ,
+        hookConfig,
+        hookState,
+        input = "",
+        hookScript = "",
+        ...hookArgs
+      ] = hookCall.split("\0");
+      assert.equal(hookScript, join(installDir, "embercline-hook.mjs"));
+      const spawned: Array<{
+        file: string;
+        args: string[];
+        options: SpawnOptions;
+        unref: boolean;
+      }> = [];
+      const realSpawn = childProcess.spawn;
+      const realStdin = Object.getOwnPropertyDescriptor(process, "stdin");
+      assert.ok(realStdin);
+      childProcess.spawn = ((
+        file: string,
+        args: string[],
+        options: SpawnOptions,
+      ) => {
+        const call = {
+          file,
+          args,
+          options: { ...options, env: options.env && { ...options.env } },
+          unref: false,
+        };
+        spawned.push(call);
+        return {
+          on() {},
+          unref() {
+            call.unref = true;
+          },
+        };
+      }) as unknown as typeof childProcess.spawn;
+      syncBuiltinESMExports();
+      Object.defineProperty(process, "stdin", {
+        value: Readable.from([Buffer.from(input, "utf8")]),
+        configurable: true,
+      });
+      const hookRun = await runInstalled(hookArgs, {
+        PATH: process.env.PATH,
+        HOME: home,
+        EMBERCLINE_CONFIG_FILE: hookConfig,
+        EMBERCLINE_STATE_FILE: hookState,
+      }).finally(() => {
+        childProcess.spawn = realSpawn;
+        syncBuiltinESMExports();
+        Object.defineProperty(process, "stdin", realStdin);
+      });
+      assert.deepEqual(hookRun, { status: 0, stdout: "{}\n", stderr: "" });
+      const [sender] = spawned;
+      assert.ok(sender && spawned.length === 1);
+      const { env: senderEnv, ...senderOptions } = sender.options;
+      assert.ok(senderEnv, "the sender is started without env");
+      assert.deepEqual(senderOptions, {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      assert.equal(sender.unref, true);
+      assert.equal(sender.file, process.execPath);
+      const [senderScript = "", ...senderArgs] = sender.args;
+      assert.equal(realpathSync(senderScript), realpathSync(hookScript));
+      assert.deepEqual(received, []);
+      const sent = await runInstalled(senderArgs, senderEnv);
+      assert.equal(sent.status, 0, sent.stderr);
+      assert.notEqual(
+        readJson(state).last_send,
+        null,
+        "the sender did not update the state",
+      );
+      assert.equal(existsSync(`${state}.lock`), false);
       assert.deepEqual(received, [
-        { url: "/other/api/v1/observations", count: 1 },
+        {
+          method: "POST",
+          url: `${origin}/other/api/v1/observations`,
+          count: 1,
+        },
       ]);
 
-      const status = JSON.parse(sh(statusCommand));
+      // A node function prints the paths and arguments that the status command
+      // gives it; the installed file then runs with them.
+      const statusCall = await shell.run(
+        `node() { printf '\\0%s' "$EMBERCLINE_CONFIG_FILE" "$EMBERCLINE_STATE_FILE" "$AGY_HOOKS_FILE" "$@"; }
+${statusCommand}`,
+      );
+      const [, configArg, stateArg, hooksArg, script = "", ...statusArgs] =
+        statusCall.split("\0");
+      assert.equal(script, join(installDir, "embercline-hook.mjs"));
+      const statusRun = await runEntry(script, statusArgs, {
+        PATH: process.env.PATH,
+        HOME: home,
+        EMBERCLINE_CONFIG_FILE: configArg,
+        EMBERCLINE_STATE_FILE: stateArg,
+        AGY_HOOKS_FILE: hooksArg,
+      });
+      assert.equal(statusRun.status, 0, statusRun.stderr);
+      const status = JSON.parse(statusRun.stdout);
       assert.equal(status.endpoint_url, `${origin}/other`);
       assert.equal(status.stop_hook_registered, true);
       assert.deepEqual(status.last_send, readJson(state).last_send);
@@ -5319,6 +6564,8 @@ exit 1
         join(other, "state/.state.json"),
         join(other, "state/.state.json.lock"),
         join(other, "state/.record-status.json"),
+        join(other, "state/.record-conversations.json"),
+        join(other, "state/.record-conversations.json.lock"),
         config,
         join(installDir, "filter.mjs"),
         join(installDir, "embercline-hook.mjs"),
@@ -5327,7 +6574,9 @@ exit 1
         writeFileSync(`${prefix}.${leftover}`, "");
       }
       writeFileSync(join(installDir, `install.sh.${leftover}.marked`), "");
-      sh(uninstallCommand);
+      writeFileSync(join(other, "state/record-conversations.json"), "");
+      writeFileSync(join(other, "state/record-conversations.json.lock"), "");
+      await shell.run(shell.inProcessFiles + uninstallCommand);
       assert.deepEqual(readJson(hooks), otherHooks);
       // Installed files, config, and state are gone; nothing was created by the characters in the path
       assert.deepEqual(readdirSync(other), ["hooks.json"]);
@@ -5338,7 +6587,8 @@ exit 1
       ]);
       assert.deepEqual(snapshot(home), homeBefore);
     } finally {
-      server.close();
+      await shell.close();
+      globalThis.fetch = realFetch;
       rmSync(root, { recursive: true, force: true });
     }
   });
