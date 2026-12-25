@@ -1,18 +1,24 @@
 import { buildCircuitBreakerResponse } from "./circuit-breaker.ts";
 import {
+  buildRateLimitResponse,
+  type HashedSource,
+  SourceSendLimiter,
+} from "./rate-limit.ts";
+import {
   buildObservationResponse,
   buildWeatherSnapshot,
   createEmptyRingSlots,
+  dropInactiveSlots,
   type InternalRingPayload,
-  isValidRingSlot,
+  MAX_ACTIVE_KEYS,
   MAX_ACTIVE_MODELS,
-  MAX_ACTIVE_ROUTES,
-  MAX_KEYS_PER_SLOT,
   parseMinSeriesSamples,
   parsePositiveIntSetting,
   RING_SLOT_COUNT,
   type RingSlot,
-  recordRingObservation,
+  recordRingObservations,
+  restoreRingSlot,
+  ringSlotIndex,
 } from "./ring-aggregator.ts";
 import type {
   CoarseRegion,
@@ -32,33 +38,11 @@ export interface WeatherDOOptions {
   monthlyWriteCap?: number;
   minSeriesSamples?: number;
   maxActiveModels?: number;
-  maxActiveRoutes?: number;
-  maxKeysPerSlot?: number;
+  maxActiveKeys?: number;
   now?: () => number;
 }
 
 interface CircuitState {
-  utcDay: string;
-  dailyCount: number;
-  utcMonth: string;
-  monthlyCount: number;
-  trippedUntilMs: number;
-}
-
-interface TableRow {
-  [key: string]: SqlStorageValue;
-  name: string;
-}
-
-interface RingSlotRow {
-  [key: string]: SqlStorageValue;
-  slot: number;
-  minute_epoch: number;
-  payload: string;
-}
-
-interface CircuitStateRow {
-  [key: string]: SqlStorageValue;
   utc_day: string;
   daily_count: number;
   utc_month: string;
@@ -66,10 +50,28 @@ interface CircuitStateRow {
   tripped_until_ms: number;
 }
 
+/** The JSON of the only saved row. */
+interface SavedState {
+  slots: RingSlot[];
+  circuit: CircuitState;
+}
+
+interface TableRow {
+  [key: string]: SqlStorageValue;
+  name: string;
+}
+
+interface StateRow {
+  [key: string]: SqlStorageValue;
+  payload: string;
+}
+
 interface ObservePayload {
   observations: NormalizedObservation[];
   query: WeatherQuery | null;
   caller_region: CoarseRegion;
+  /** Normalized address of the sender. Only its salted hash is kept, in memory. */
+  source: string;
 }
 
 function getUtcDay(nowMs: number): string {
@@ -117,12 +119,41 @@ function internalErrorResponse(): Response {
 function createCircuitState(nowMs: number): CircuitState {
   const utcDay = getUtcDay(nowMs);
   return {
-    utcDay,
-    dailyCount: 0,
-    utcMonth: getUtcMonth(utcDay),
-    monthlyCount: 0,
-    trippedUntilMs: 0,
+    utc_day: utcDay,
+    daily_count: 0,
+    utc_month: getUtcMonth(utcDay),
+    monthly_count: 0,
+    tripped_until_ms: 0,
   };
+}
+
+function isCount(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
+}
+
+function isValidCircuitState(value: unknown): value is CircuitState {
+  if (value === null || typeof value !== "object") {
+    return false;
+  }
+  const obj = value as Record<string, unknown>;
+  return (
+    typeof obj.utc_day === "string" &&
+    typeof obj.utc_month === "string" &&
+    isCount(obj.daily_count) &&
+    isCount(obj.monthly_count) &&
+    isCount(obj.tripped_until_ms)
+  );
+}
+
+function parseSavedState(payload: string): Record<string, unknown> {
+  try {
+    const parsed: unknown = JSON.parse(payload);
+    return parsed !== null && typeof parsed === "object"
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
 }
 
 export class EmberclineWeatherDO {
@@ -131,14 +162,14 @@ export class EmberclineWeatherDO {
   private readonly monthlyWriteCap: number;
   private readonly minSeriesSamples: number;
   private readonly maxActiveModels: number;
-  private readonly maxActiveRoutes: number;
-  private readonly maxKeysPerSlot: number;
+  private readonly maxActiveKeys: number;
   private readonly now: () => number;
 
   private initialized = false;
-  private tablesExist = false;
+  private tableExists = false;
   private slots: Array<RingSlot | null> = createEmptyRingSlots();
   private circuitState: CircuitState;
+  private readonly sourceLimiter = new SourceSendLimiter();
 
   constructor(
     state: DurableObjectState,
@@ -170,43 +201,31 @@ export class EmberclineWeatherDO {
       options?.maxActiveModels ?? MAX_ACTIVE_MODELS,
       "maxActiveModels",
     );
-    this.maxActiveRoutes = validatePositiveCap(
-      options?.maxActiveRoutes ?? MAX_ACTIVE_ROUTES,
-      "maxActiveRoutes",
-    );
-    this.maxKeysPerSlot = validatePositiveCap(
-      options?.maxKeysPerSlot ?? MAX_KEYS_PER_SLOT,
-      "maxKeysPerSlot",
+    this.maxActiveKeys = validatePositiveCap(
+      options?.maxActiveKeys ?? MAX_ACTIVE_KEYS,
+      "maxActiveKeys",
     );
     this.now = options?.now ?? Date.now;
 
     this.circuitState = createCircuitState(this.now());
   }
 
-  private createTables(): void {
+  private createTable(): void {
     const sql = this.state.storage.sql;
+    sql.exec("DROP TABLE IF EXISTS ring_slots");
+    sql.exec("DROP TABLE IF EXISTS circuit_state");
     sql.exec(`
-      CREATE TABLE IF NOT EXISTS ring_slots (
-        slot INTEGER PRIMARY KEY,
-        minute_epoch INTEGER NOT NULL,
-        payload TEXT NOT NULL
-      )
-    `);
-    sql.exec(`
-      CREATE TABLE IF NOT EXISTS circuit_state (
+      CREATE TABLE weather_state (
         id INTEGER PRIMARY KEY CHECK (id = 1),
-        utc_day TEXT NOT NULL,
-        daily_count INTEGER NOT NULL,
-        utc_month TEXT NOT NULL,
-        monthly_count INTEGER NOT NULL,
-        tripped_until_ms INTEGER NOT NULL
+        payload TEXT NOT NULL
       )
     `);
   }
 
   /**
    * Loads the committed state with reads only, so that GET keeps serving it while
-   * SQLite rejects writes. An unreadable slot row is ignored until its slot is rewritten.
+   * SQLite rejects writes. An invalid count, slot, or circuit state is left out, and the
+   * next write replaces the row.
    */
   private ensureInitialized(): void {
     if (this.initialized) {
@@ -215,93 +234,40 @@ export class EmberclineWeatherDO {
     this.slots = createEmptyRingSlots();
     this.circuitState = createCircuitState(this.now());
     const sql = this.state.storage.sql;
-    this.tablesExist =
+    this.tableExists =
       sql
         .exec<TableRow>(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('ring_slots', 'circuit_state')",
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'weather_state'",
         )
-        .toArray().length === 2;
-    if (!this.tablesExist) {
-      this.initialized = true;
-      return;
-    }
-
-    const slotRows = sql
-      .exec<RingSlotRow>(
-        "SELECT slot, minute_epoch, payload FROM ring_slots WHERE slot >= 0 AND slot < 60",
-      )
-      .toArray();
-    for (const row of slotRows) {
-      const slotIndex = Number(row.slot);
-      if (slotIndex < 0 || slotIndex >= RING_SLOT_COUNT) {
-        continue;
+        .toArray().length === 1;
+    const row = this.tableExists
+      ? sql
+          .exec<StateRow>("SELECT payload FROM weather_state WHERE id = 1")
+          .toArray()[0]
+      : undefined;
+    if (row) {
+      const { slots, circuit } = parseSavedState(row.payload);
+      for (const saved of Array.isArray(slots) ? slots : []) {
+        const slot = restoreRingSlot(saved);
+        if (slot) {
+          this.slots[ringSlotIndex(slot.minuteEpoch)] = slot;
+        }
       }
-      const minuteEpoch = Number(row.minute_epoch);
-      if (!Number.isInteger(minuteEpoch)) {
-        continue;
-      }
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(String(row.payload));
-      } catch {
-        continue;
-      }
-      const slot: unknown =
-        parsed !== null && typeof parsed === "object"
-          ? { ...parsed, minuteEpoch }
-          : null;
-      if (isValidRingSlot(slot)) {
-        this.slots[slotIndex] = slot;
+      if (isValidCircuitState(circuit)) {
+        this.circuitState = circuit;
       }
     }
-
-    const circuitRows = sql
-      .exec<CircuitStateRow>(
-        "SELECT utc_day, daily_count, utc_month, monthly_count, tripped_until_ms FROM circuit_state WHERE id = 1",
-      )
-      .toArray();
-    const saved = circuitRows[0];
-    if (saved) {
-      this.circuitState = {
-        utcDay: String(saved.utc_day),
-        dailyCount: Number(saved.daily_count),
-        utcMonth: String(saved.utc_month),
-        monthlyCount: Number(saved.monthly_count),
-        trippedUntilMs: Number(saved.tripped_until_ms),
-      };
-    }
-
     this.initialized = true;
   }
 
-  private persistCircuitState(): void {
-    const sql = this.state.storage.sql;
-    sql.exec(
-      `INSERT OR REPLACE INTO circuit_state (id, utc_day, daily_count, utc_month, monthly_count, tripped_until_ms)
-       VALUES (1, ?, ?, ?, ?, ?)`,
-      this.circuitState.utcDay,
-      this.circuitState.dailyCount,
-      this.circuitState.utcMonth,
-      this.circuitState.monthlyCount,
-      this.circuitState.trippedUntilMs,
-    );
-  }
-
-  private persistSlot(slotIndex: number): void {
-    const sql = this.state.storage.sql;
-    const slot = this.slots[slotIndex];
-    if (!slot) {
-      throw new Error(`Ring slot ${slotIndex} has no data to save`);
-    }
-    sql.exec(
-      `INSERT OR REPLACE INTO ring_slots (slot, minute_epoch, payload)
-       VALUES (?, ?, ?)`,
-      slotIndex,
-      slot.minuteEpoch,
-      JSON.stringify({
-        counts: slot.counts,
-        evictedSamples: slot.evictedSamples,
-      }),
+  private saveState(): void {
+    const saved: SavedState = {
+      slots: this.slots.filter((slot) => slot !== null),
+      circuit: this.circuitState,
+    };
+    this.state.storage.sql.exec(
+      "INSERT OR REPLACE INTO weather_state (id, payload) VALUES (1, ?)",
+      JSON.stringify(saved),
     );
   }
 
@@ -309,88 +275,89 @@ export class EmberclineWeatherDO {
     const utcDay = getUtcDay(nowMs);
     const utcMonth = getUtcMonth(utcDay);
 
-    if (this.circuitState.utcDay !== utcDay) {
-      this.circuitState.utcDay = utcDay;
-      this.circuitState.dailyCount = 0;
+    if (this.circuitState.utc_day !== utcDay) {
+      this.circuitState.utc_day = utcDay;
+      this.circuitState.daily_count = 0;
     }
-    if (this.circuitState.utcMonth !== utcMonth) {
-      this.circuitState.utcMonth = utcMonth;
-      this.circuitState.monthlyCount = 0;
+    if (this.circuitState.utc_month !== utcMonth) {
+      this.circuitState.utc_month = utcMonth;
+      this.circuitState.monthly_count = 0;
     }
-    this.circuitState.trippedUntilMs = 0;
   }
 
-  /** Returns when writes may resume if `rows` more rows exceed a cap, or 0 if they fit. */
-  private blockedUntilMs(rows: number, nowMs: number): number {
-    if (this.circuitState.monthlyCount + rows > this.monthlyWriteCap) {
+  /** Returns when writes may resume if one more row exceeds a cap, or 0 if it fits. */
+  private blockedUntilMs(nowMs: number): number {
+    if (this.circuitState.monthly_count >= this.monthlyWriteCap) {
       return nextUtcMonthStartMs(nowMs);
     }
-    if (this.circuitState.dailyCount + rows > this.dailyWriteCap) {
+    if (this.circuitState.daily_count >= this.dailyWriteCap) {
       return nextUtcDayStartMs(nowMs);
     }
     return 0;
   }
 
   /**
-   * Records the observations of one request. Every mutated slot row and the
-   * circuit_state row commit in one transaction, and the caps count those rows.
-   * A request that would exceed a cap saves only the tripped circuit_state row.
-   * Whenever the slots are not saved, memory is discarded so that the next request
-   * reloads the committed state.
+   * Records the observations of one request by writing the single row once. A request over
+   * a cap writes the row with the tripped circuit state and without its observations.
+   * If the write fails, memory is discarded so that the next request reloads the committed
+   * state.
    */
   private commitObservations(
     observations: NormalizedObservation[],
+    source: HashedSource,
     nowMs: number,
   ): Response | null {
-    if (this.circuitState.trippedUntilMs > nowMs) {
+    if (this.circuitState.tripped_until_ms > nowMs) {
       return buildCircuitBreakerResponse(
-        this.circuitState.trippedUntilMs,
+        this.circuitState.tripped_until_ms,
         nowMs,
       );
     }
-    const receivedEpochSeconds = Math.floor(nowMs / 1000);
-    let saved = false;
+    const retryAfterSeconds = this.sourceLimiter.retryAfterSeconds(
+      source,
+      nowMs,
+    );
+    if (retryAfterSeconds > 0) {
+      return buildRateLimitResponse(retryAfterSeconds);
+    }
     try {
-      const trippedUntilMs = this.state.storage.transactionSync(() => {
-        if (!this.tablesExist) {
-          this.createTables();
+      this.state.storage.transactionSync(() => {
+        if (!this.tableExists) {
+          this.createTable();
         }
         this.startWritePeriod(nowMs);
-        const mutatedSlots = new Set<number>();
-        for (const obs of observations) {
-          recordRingObservation(this.slots, obs, receivedEpochSeconds, {
-            maxActiveModels: this.maxActiveModels,
-            maxActiveRoutes: this.maxActiveRoutes,
-            maxKeysPerSlot: this.maxKeysPerSlot,
-            onSlotMutated: (slotIndex) => {
-              mutatedSlots.add(slotIndex);
-            },
-          });
-        }
-        const blockedUntilMs = this.blockedUntilMs(
-          mutatedSlots.size + 1,
-          nowMs,
-        );
+        const blockedUntilMs = this.blockedUntilMs(nowMs);
         if (blockedUntilMs > 0) {
-          mutatedSlots.clear();
+          dropInactiveSlots(this.slots, Math.floor(nowMs / 60_000));
+        } else {
+          recordRingObservations(
+            this.slots,
+            observations,
+            Math.floor(nowMs / 1000),
+            {
+              maxActiveModels: this.maxActiveModels,
+              maxActiveKeys: this.maxActiveKeys,
+            },
+          );
         }
-        for (const slotIndex of mutatedSlots) {
-          this.persistSlot(slotIndex);
-        }
-        this.circuitState.dailyCount += mutatedSlots.size + 1;
-        this.circuitState.monthlyCount += mutatedSlots.size + 1;
-        this.circuitState.trippedUntilMs = blockedUntilMs;
-        this.persistCircuitState();
-        return blockedUntilMs;
+        this.circuitState.daily_count += 1;
+        this.circuitState.monthly_count += 1;
+        this.circuitState.tripped_until_ms = blockedUntilMs;
+        this.saveState();
       });
-      this.tablesExist = true;
-      saved = trippedUntilMs === 0;
-      return saved ? null : buildCircuitBreakerResponse(trippedUntilMs, nowMs);
-    } finally {
-      if (!saved) {
-        this.initialized = false;
-      }
+    } catch (err) {
+      this.initialized = false;
+      throw err;
     }
+    this.tableExists = true;
+    if (this.circuitState.tripped_until_ms > 0) {
+      return buildCircuitBreakerResponse(
+        this.circuitState.tripped_until_ms,
+        nowMs,
+      );
+    }
+    this.sourceLimiter.recordAccepted(source, nowMs);
+    return null;
   }
 
   private buildSnapshot(
@@ -433,10 +400,26 @@ export class EmberclineWeatherDO {
 
       if (request.method === "POST" && url.pathname === "/observe") {
         const payload = (await request.json()) as ObservePayload;
-        // A concurrent request may have failed to commit while the body was read.
+        if (typeof payload.source !== "string" || payload.source === "") {
+          throw new Error("source is required");
+        }
+        let source: HashedSource;
+        let nowMs: number;
+        do {
+          source = await this.sourceLimiter.hashSource(
+            payload.source,
+            this.now(),
+          );
+          nowMs = this.now();
+        } while (!this.sourceLimiter.isCurrent(source, nowMs));
+        // No await from here to the response: a concurrent request may have failed to
+        // commit before, and none can come between the limit check and the count.
         this.ensureInitialized();
-        const nowMs = this.now();
-        const blocked = this.commitObservations(payload.observations, nowMs);
+        const blocked = this.commitObservations(
+          payload.observations,
+          source,
+          nowMs,
+        );
         if (blocked) {
           return blocked;
         }
@@ -459,7 +442,9 @@ export class EmberclineWeatherDO {
       }
 
       if (request.method === "GET" && url.pathname === "/internal/ring") {
-        const ringPayload = this.buildActiveRingPayload(this.now());
+        const nowMs = this.now();
+        this.sourceLimiter.dropExpiredPeriods(nowMs);
+        const ringPayload = this.buildActiveRingPayload(nowMs);
         return Response.json(ringPayload, {
           status: 200,
           headers: { "Cache-Control": "no-store" },

@@ -1,11 +1,25 @@
 import {
   ALLOWED_RESOLUTIONS,
   COARSE_REGIONS,
+  CONTEXT_TOKENS_BANDS,
   type CoarseRegion,
+  type ContextTokensBand,
   DEFAULT_RESOLUTION,
   type ResolutionMinutes,
+  type WeatherBucket,
   type WeatherSnapshot,
 } from "./types.ts";
+
+/** The vertical axes, in the order in which a model stacks its heatmaps. */
+export const HEATMAP_AXES = ["region", "context"] as const;
+export type HeatmapAxis = (typeof HEATMAP_AXES)[number];
+
+const CONTEXT_BAND_LABELS: Readonly<Record<ContextTokensBand, string>> = {
+  "0_32k": "< 32k",
+  "32k_128k": "32k–128k",
+  "128k_256k": "128k–256k",
+  "256k_plus": "256k+",
+};
 
 export interface HeatmapCell {
   readonly index: number;
@@ -14,26 +28,23 @@ export interface HeatmapCell {
   readonly hits: number;
   readonly total: number;
   readonly hitRate: number | null;
-  readonly trendDelta: number | null;
 }
 
-export interface RegionHeatmap {
-  readonly region: CoarseRegion;
+export interface HeatmapRow {
+  readonly label: string;
   readonly totalSamples: number;
   readonly cells: readonly HeatmapCell[];
 }
 
 export interface ModelHeatmap {
-  /** `null` is the single unobserved heatmap of a snapshot without any series. */
+  /** `null` is the single unobserved entry of a snapshot without any series. */
   readonly model: string | null;
-  readonly totalSamples: number;
   readonly slotCount: number;
   readonly resolutionMinutes: number;
-  readonly regions: readonly RegionHeatmap[];
+  readonly rows: Readonly<Record<HeatmapAxis, readonly HeatmapRow[]>>;
 }
 
 export interface HeatmapSummary {
-  readonly totalSamples: number;
   readonly slotCount: number;
   readonly resolutionMinutes: number;
   readonly models: readonly ModelHeatmap[];
@@ -43,18 +54,13 @@ export type ResolutionParseResult =
   { ok: true; value: ResolutionMinutes } | { ok: false; raw: string };
 
 interface ModelAccumulator {
-  totalSamples: number;
-  readonly regionTotals: Record<CoarseRegion, number>;
-  readonly regionAccumulators: Record<CoarseRegion, SlotAccumulator[]>;
+  readonly region: Readonly<Record<CoarseRegion, SlotAccumulator[]>>;
+  readonly context: Readonly<Record<ContextTokensBand, SlotAccumulator[]>>;
 }
 
 interface SlotAccumulator {
   hits: number;
   total: number;
-  earlierHits: number;
-  earlierTotal: number;
-  recentHits: number;
-  recentTotal: number;
 }
 
 export function resolveInitialResolution(
@@ -77,10 +83,6 @@ function createEmptyAccumulators(slotCount: number): SlotAccumulator[] {
     list.push({
       hits: 0,
       total: 0,
-      earlierHits: 0,
-      earlierTotal: 0,
-      recentHits: 0,
-      recentTotal: 0,
     });
   }
   return list;
@@ -88,19 +90,50 @@ function createEmptyAccumulators(slotCount: number): SlotAccumulator[] {
 
 function createEmptyModelAccumulator(slotCount: number): ModelAccumulator {
   return {
-    totalSamples: 0,
-    regionTotals: {
-      APAC: 0,
-      NAM: 0,
-      EUR: 0,
-      OTHER: 0,
-    },
-    regionAccumulators: {
+    region: {
       APAC: createEmptyAccumulators(slotCount),
       NAM: createEmptyAccumulators(slotCount),
       EUR: createEmptyAccumulators(slotCount),
       OTHER: createEmptyAccumulators(slotCount),
     },
+    context: {
+      "0_32k": createEmptyAccumulators(slotCount),
+      "32k_128k": createEmptyAccumulators(slotCount),
+      "128k_256k": createEmptyAccumulators(slotCount),
+      "256k_plus": createEmptyAccumulators(slotCount),
+    },
+  };
+}
+
+function addBuckets(
+  accumulators: readonly SlotAccumulator[],
+  buckets: readonly WeatherBucket[],
+  resolutionMinutes: number,
+): void {
+  for (const bucket of buckets) {
+    if (bucket.total <= 0) {
+      continue;
+    }
+    const gapStartMin = Math.floor(bucket.gap_min_seconds / 60);
+    const rawIdx = Math.floor(gapStartMin / resolutionMinutes);
+    const acc = accumulators[Math.min(accumulators.length - 1, rawIdx)];
+    if (!acc) {
+      continue;
+    }
+    acc.hits += bucket.hits;
+    acc.total += bucket.total;
+  }
+}
+
+function finalizeRow(
+  label: string,
+  accumulators: readonly SlotAccumulator[],
+  resolutionMinutes: number,
+): HeatmapRow {
+  return {
+    label,
+    totalSamples: accumulators.reduce((sum, acc) => sum + acc.total, 0),
+    cells: finalizeCells(accumulators, resolutionMinutes),
   };
 }
 
@@ -112,12 +145,6 @@ function finalizeCells(
     const gapStartMin = index * resolutionMinutes;
     const gapEndMin = gapStartMin + resolutionMinutes;
     const hitRate = acc.total > 0 ? acc.hits / acc.total : null;
-    const trendDelta =
-      acc.recentTotal > 0 && acc.earlierTotal > 0
-        ? (acc.recentHits / acc.recentTotal -
-            acc.earlierHits / acc.earlierTotal) *
-          100
-        : null;
     return {
       index,
       gapStartMin,
@@ -125,7 +152,6 @@ function finalizeCells(
       hits: acc.hits,
       total: acc.total,
       hitRate,
-      trendDelta,
     };
   });
 }
@@ -142,18 +168,6 @@ export function formatHitRatePercent(hits: number, total: number): string {
     return "0%";
   }
   return `${Math.min(99, Math.max(1, Math.round((hits / total) * 100)))}%`;
-}
-
-export function formatTrendDeltaPoints(deltaPt: number | null): string {
-  if (deltaPt === null) {
-    return "—";
-  }
-  const rounded = Math.round(deltaPt * 10) / 10;
-  if (rounded === 0) {
-    return "0.0pt";
-  }
-  const sign = rounded > 0 ? "+" : "";
-  return `${sign}${rounded.toFixed(1)}pt`;
 }
 
 export function aggregateModelHeatmaps(
@@ -178,38 +192,28 @@ export function aggregateModelHeatmaps(
 
   const byModel = new Map<string, ModelAccumulator>();
 
-  for (const series of snapshot.series) {
-    let entry = byModel.get(series.model);
+  const accumulatorOf = (model: string): ModelAccumulator => {
+    let entry = byModel.get(model);
     if (!entry) {
       entry = createEmptyModelAccumulator(slotCount);
-      byModel.set(series.model, entry);
+      byModel.set(model, entry);
     }
+    return entry;
+  };
 
-    const regionAccs = entry.regionAccumulators[series.region];
-    for (const bucket of series.buckets) {
-      if (bucket.total <= 0) {
-        continue;
-      }
-      const gapStartMin = Math.floor(bucket.gap_min_seconds / 60);
-      const rawIdx = Math.floor(gapStartMin / resolutionMinutes);
-      if (rawIdx < 0) {
-        continue;
-      }
-      const idx = Math.min(slotCount - 1, rawIdx);
-      const acc = regionAccs[idx];
-      if (!acc) {
-        continue;
-      }
-
-      acc.hits += bucket.hits;
-      acc.total += bucket.total;
-      acc.earlierHits += bucket.earlier_hits;
-      acc.earlierTotal += bucket.earlier_total;
-      acc.recentHits += bucket.recent_hits;
-      acc.recentTotal += bucket.recent_total;
-      entry.regionTotals[series.region] += bucket.total;
-      entry.totalSamples += bucket.total;
-    }
+  for (const { model, region, buckets } of snapshot.series) {
+    addBuckets(accumulatorOf(model).region[region], buckets, resolutionMinutes);
+  }
+  for (const {
+    model,
+    context_tokens_band,
+    buckets,
+  } of snapshot.context_series) {
+    addBuckets(
+      accumulatorOf(model).context[context_tokens_band],
+      buckets,
+      resolutionMinutes,
+    );
   }
 
   const entries: [string | null, ModelAccumulator][] =
@@ -217,24 +221,25 @@ export function aggregateModelHeatmaps(
       ? [[null, createEmptyModelAccumulator(slotCount)]]
       : Array.from(byModel.entries()).sort(([a], [b]) => a.localeCompare(b));
 
-  const models: ModelHeatmap[] = entries.map(([model, entry]) => {
-    const regions: RegionHeatmap[] = COARSE_REGIONS.map((region) => ({
-      region,
-      totalSamples: entry.regionTotals[region],
-      cells: finalizeCells(entry.regionAccumulators[region], resolutionMinutes),
-    }));
-
-    return {
-      model,
-      totalSamples: entry.totalSamples,
-      slotCount,
-      resolutionMinutes,
-      regions,
-    };
-  });
+  const models: ModelHeatmap[] = entries.map(([model, entry]) => ({
+    model,
+    slotCount,
+    resolutionMinutes,
+    rows: {
+      region: COARSE_REGIONS.map((region) =>
+        finalizeRow(region, entry.region[region], resolutionMinutes),
+      ),
+      context: CONTEXT_TOKENS_BANDS.map((band) =>
+        finalizeRow(
+          CONTEXT_BAND_LABELS[band],
+          entry.context[band],
+          resolutionMinutes,
+        ),
+      ),
+    },
+  }));
 
   return {
-    totalSamples: snapshot.total_samples,
     slotCount,
     resolutionMinutes,
     models,

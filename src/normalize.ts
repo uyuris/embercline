@@ -1,19 +1,17 @@
 import {
   COARSE_REGIONS,
+  CONTEXT_TOKENS_BANDS,
   type CoarseRegion,
+  type ContextTokensBand,
   type NormalizedObservation,
   type ObservationError,
-  READ_RATIO_BANDS,
-  type ReadRatioBand,
   type WeatherQuery,
 } from "./types.ts";
 
 export const EFFORT_SUFFIX_RE = /-(minimal|low|medium|high|xhigh)$/;
 export const BASE_MODEL_RE = /^[a-z0-9][a-z0-9._-]{0,62}[a-z0-9]$/;
-export const ROUTE_RE = /^[a-z0-9][a-z0-9._-]{1,31}$/;
 const UNSIGNED_INT_RE = /^\d+$/;
 
-export const DEFAULT_ROUTE = "custom";
 export const MAX_BATCH_OBSERVATIONS = 64;
 /**
  * Smallest `previous_total_input_tokens` accepted. The last block of about 2,048 tokens is
@@ -37,11 +35,10 @@ const TOKENS_TOGETHER_REASON =
   "is required: previous_total_input_tokens, total_input_tokens, and cache_read_tokens must be provided together";
 const ALLOWED_OBSERVATION_KEYS: ReadonlySet<string> = new Set([
   "model",
-  "route",
   "gap_seconds",
   "age_seconds",
   "cache_hit",
-  "read_ratio_band",
+  "context_tokens_band",
   ...TOKEN_FIELDS,
 ]);
 /** Names of the weather query, shared by the GET search params and the POST `query`. */
@@ -50,11 +47,12 @@ const ALLOWED_QUERY_KEYS: ReadonlySet<string> = new Set([
   "window_minutes",
   "model",
   "region",
-  "route",
   "gap_seconds",
 ]);
 const MAX_ECHOED_NAME_LENGTH = 40;
-const READ_RATIO_BAND_SET: ReadonlySet<string> = new Set(READ_RATIO_BANDS);
+const CONTEXT_TOKENS_BAND_SET: ReadonlySet<string> = new Set(
+  CONTEXT_TOKENS_BANDS,
+);
 const COARSE_REGION_SET: ReadonlySet<string> = new Set(COARSE_REGIONS);
 const SELF_REGION = "self";
 
@@ -123,13 +121,6 @@ export function resolveCoarseRegion(cfContinent?: unknown): CoarseRegion {
     return "EUR";
   }
   return "OTHER";
-}
-
-function validateRoute(raw: unknown): string {
-  if (typeof raw !== "string" || !ROUTE_RE.test(raw)) {
-    throw new FieldError("route", "must match /^[a-z0-9][a-z0-9._-]{1,31}$/");
-  }
-  return raw;
 }
 
 /** Accepts a region name, or `self` for the region of the connection. */
@@ -232,34 +223,30 @@ function validateCacheHit(raw: unknown): boolean {
   return raw;
 }
 
-/** Cache reads relative to the previous turn's total input; reads beyond it are "75_100". */
-function classifyReadRatioBandFromTokens(
-  cacheReadTokens: bigint,
-  previousTotalTokens: bigint,
-): ReadRatioBand {
-  if (cacheReadTokens <= 0n) {
-    return "0";
+/** Range of a total input token count; each lower bound belongs to its band. */
+export function classifyContextTokensBand(
+  totalTokens: number,
+): ContextTokensBand {
+  if (totalTokens < 32_000) {
+    return "0_32k";
   }
-  if (4n * cacheReadTokens < previousTotalTokens) {
-    return "1_25";
+  if (totalTokens < 128_000) {
+    return "32k_128k";
   }
-  if (2n * cacheReadTokens <= previousTotalTokens) {
-    return "25_50";
+  if (totalTokens < 256_000) {
+    return "128k_256k";
   }
-  if (4n * cacheReadTokens < 3n * previousTotalTokens) {
-    return "50_75";
-  }
-  return "75_100";
+  return "256k_plus";
 }
 
-function validateReadRatioBand(raw: unknown): ReadRatioBand {
-  if (typeof raw !== "string" || !READ_RATIO_BAND_SET.has(raw)) {
+function validateContextTokensBand(raw: unknown): ContextTokensBand {
+  if (typeof raw !== "string" || !CONTEXT_TOKENS_BAND_SET.has(raw)) {
     throw new FieldError(
-      "read_ratio_band",
-      `must be one of: ${READ_RATIO_BANDS.join(", ")}`,
+      "context_tokens_band",
+      `must be one of: ${CONTEXT_TOKENS_BANDS.join(", ")}`,
     );
   }
-  return raw as ReadRatioBand;
+  return raw as ContextTokensBand;
 }
 
 /** Minute slot (0..59) an elapsed time belongs to; 3600 seconds falls into the last minute. */
@@ -308,10 +295,6 @@ function normalizeObservation(
     );
   }
   const model = check("model", () => normalizeBaseModel(obj.model));
-  const route =
-    obj.route === undefined
-      ? DEFAULT_ROUTE
-      : check("route", () => validateRoute(obj.route));
   const gapSeconds = check("gap_seconds", () =>
     validateIntegerInRange(obj.gap_seconds, "gap_seconds", 0, 3600),
   );
@@ -323,7 +306,7 @@ function normalizeObservation(
         );
 
   const usesTokens = TOKEN_FIELDS.some((field) => obj[field] !== undefined);
-  let tokenBand: ReadRatioBand | null = null;
+  let tokenBand: ContextTokensBand | null = null;
   let tokenHit: boolean | null = null;
   if (usesTokens) {
     const checkTokens = (
@@ -360,12 +343,11 @@ function normalizeObservation(
     if (total !== null && cacheRead !== null && cacheRead > total) {
       reject("cache_read_tokens", "must not exceed total_input_tokens");
     }
+    if (previousTotal !== null) {
+      tokenBand = classifyContextTokensBand(previousTotal);
+    }
     if (previousTotal !== null && total !== null && cacheRead !== null) {
       tokenHit = 2n * BigInt(cacheRead) > BigInt(previousTotal);
-      tokenBand = classifyReadRatioBandFromTokens(
-        BigInt(cacheRead),
-        BigInt(previousTotal),
-      );
     }
   }
 
@@ -382,42 +364,33 @@ function normalizeObservation(
     );
   }
 
-  let readRatioBand = tokenBand;
-  if (obj.read_ratio_band !== undefined) {
-    readRatioBand = check("read_ratio_band", () =>
-      validateReadRatioBand(obj.read_ratio_band),
+  let contextBand = tokenBand;
+  if (obj.context_tokens_band !== undefined) {
+    contextBand = check("context_tokens_band", () =>
+      validateContextTokensBand(obj.context_tokens_band),
     );
-    if (readRatioBand !== null) {
-      if (tokenBand !== null && readRatioBand !== tokenBand) {
-        reject("read_ratio_band", "must be consistent with the token counts");
-      } else if (!usesTokens && cacheHit !== null) {
-        const isHighBand =
-          readRatioBand === "50_75" || readRatioBand === "75_100";
-        if (cacheHit !== isHighBand) {
-          reject("read_ratio_band", "must be consistent with cache_hit");
-        }
-      }
+    if (
+      contextBand !== null &&
+      tokenBand !== null &&
+      contextBand !== tokenBand
+    ) {
+      reject("context_tokens_band", "must be consistent with the token counts");
     }
-  } else if (!usesTokens && cacheHit !== null) {
-    readRatioBand = cacheHit ? "75_100" : "0";
   }
 
   if (
     !valid ||
     model === null ||
-    route === null ||
     gapSeconds === null ||
     ageSeconds === null ||
-    cacheHit === null ||
-    readRatioBand === null
+    cacheHit === null
   ) {
     return null;
   }
   return {
     model,
     region: callerRegion,
-    route,
-    read_ratio_band: readRatioBand,
+    context_tokens_band: contextBand,
     gap_seconds: gapSeconds,
     gap_minute: gapMinuteFromSeconds(gapSeconds),
     age_seconds: ageSeconds,
@@ -540,9 +513,6 @@ export function validateWeatherQueryFromJson(
   if (obj.region !== undefined) {
     query.region = validateRegionFilter(obj.region, callerRegion);
   }
-  if (obj.route !== undefined) {
-    query.route = validateRoute(obj.route);
-  }
   if (obj.gap_seconds !== undefined) {
     query.gap_seconds = validateIntegerInRange(
       obj.gap_seconds,
@@ -563,7 +533,6 @@ export function validateWeatherQueryFromSearchParams(
   const windowRaw = params.get("window_minutes");
   const modelRaw = params.get("model");
   const regionRaw = params.get("region");
-  const routeRaw = params.get("route");
   const gapRaw = params.get("gap_seconds");
 
   const query: WeatherQuery = {
@@ -582,9 +551,6 @@ export function validateWeatherQueryFromSearchParams(
   }
   if (regionRaw !== null) {
     query.region = validateRegionFilter(regionRaw, callerRegion);
-  }
-  if (routeRaw !== null) {
-    query.route = validateRoute(routeRaw);
   }
   if (gapRaw !== null) {
     query.gap_seconds = parseStrictIntParam(gapRaw, "gap_seconds", 0, 3600);

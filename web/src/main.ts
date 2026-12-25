@@ -3,13 +3,16 @@ import "./styles.css";
 import {
   aggregateModelHeatmaps,
   formatHitRatePercent,
-  formatTrendDeltaPoints,
+  HEATMAP_AXES,
+  type HeatmapAxis,
   type HeatmapCell,
+  type HeatmapRow,
   type HeatmapSummary,
   type ModelHeatmap,
   resolveInitialResolution,
 } from "./heatmap";
 import { MESSAGES, resolveInitialLocale } from "./i18n";
+import { canRefreshImmediately, isSnapshotStale } from "./refresh-policy";
 import {
   ALLOWED_RESOLUTIONS,
   DEFAULT_RESOLUTION,
@@ -44,6 +47,7 @@ const GITHUB_REPO_URL = resolveSafeGithubRepoUrl(
   import.meta.env.VITE_GITHUB_REPO_URL,
 );
 const AUTO_REFRESH_INTERVAL_MS = 60_000;
+const UNKNOWN_TIME_TEXT = "--:--:-- UTC";
 const MAX_RETRY_AFTER_INTERVAL_MS = 3_600_000;
 const VISIBILITY_REFRESH_MIN_AGE_MS = 20_000;
 const MIN_MANUAL_LOADING_MS = 580;
@@ -104,21 +108,17 @@ async function parseRetryAfterSeconds(
   return null;
 }
 
-function computeAutoRefreshIntervalMs(
-  retryAfterSeconds: number | null,
-): number {
-  if (retryAfterSeconds === null) {
-    return AUTO_REFRESH_INTERVAL_MS;
-  }
-  return Math.max(
-    AUTO_REFRESH_INTERVAL_MS,
-    Math.min(Math.ceil(retryAfterSeconds) * 1000, MAX_RETRY_AFTER_INTERVAL_MS),
+function computeRetryAfterWaitMs(retryAfterSeconds: number): number {
+  return Math.min(
+    Math.ceil(retryAfterSeconds) * 1000,
+    MAX_RETRY_AFTER_INTERVAL_MS,
   );
 }
 
 interface CellPosition {
   readonly model: string | null;
-  readonly regionIdx: number;
+  readonly axis: HeatmapAxis;
+  readonly rowIdx: number;
   readonly cellIdx: number;
 }
 
@@ -126,39 +126,43 @@ interface PopoverSelection extends CellPosition {
   readonly pinned: boolean;
 }
 
-/** One rendered heatmap. The elements outlive a snapshot; `data` is always the latest one. */
-interface ModelSectionHandle {
-  readonly sectionEl: HTMLElement;
-  /** `null` without a model name, which has no heading row. */
-  readonly samplesEl: HTMLElement | null;
+/** One rendered heatmap. The elements outlive a snapshot; `rows` is always the latest one. */
+interface HeatmapHandle {
+  readonly blockEl: HTMLElement;
   readonly trackEls: readonly HTMLElement[];
   readonly cellEls: readonly (readonly HTMLDivElement[])[];
-  data: ModelHeatmap;
-  rovingRegionIdx: number;
+  readonly slotCount: number;
+  rows: readonly HeatmapRow[];
+  rovingRowIdx: number;
   rovingCellIdx: number;
 }
 
+interface ModelSectionHandle {
+  readonly sectionEl: HTMLElement;
+  readonly heatmaps: Readonly<Record<HeatmapAxis, HeatmapHandle>>;
+}
+
 function requireCellEl(
-  handle: ModelSectionHandle,
-  regionIdx: number,
+  handle: HeatmapHandle,
+  rowIdx: number,
   cellIdx: number,
 ): HTMLDivElement {
-  const cellEl = handle.cellEls[regionIdx]?.[cellIdx];
+  const cellEl = handle.cellEls[rowIdx]?.[cellIdx];
   if (!cellEl) {
-    throw new Error(`Missing heatmap cell at (${regionIdx}, ${cellIdx})`);
+    throw new Error(`Missing heatmap cell at (${rowIdx}, ${cellIdx})`);
   }
   return cellEl;
 }
 
 function setRovingCell(
-  handle: ModelSectionHandle,
-  regionIdx: number,
+  handle: HeatmapHandle,
+  rowIdx: number,
   cellIdx: number,
 ): HTMLDivElement {
-  const nextEl = requireCellEl(handle, regionIdx, cellIdx);
-  requireCellEl(handle, handle.rovingRegionIdx, handle.rovingCellIdx).tabIndex =
+  const nextEl = requireCellEl(handle, rowIdx, cellIdx);
+  requireCellEl(handle, handle.rovingRowIdx, handle.rovingCellIdx).tabIndex =
     -1;
-  handle.rovingRegionIdx = regionIdx;
+  handle.rovingRowIdx = rowIdx;
   handle.rovingCellIdx = cellIdx;
   nextEl.tabIndex = 0;
   return nextEl;
@@ -298,7 +302,7 @@ function buildOneLiner(): string {
 function formatUtcTimestamp(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) {
-    return "--:--:-- UTC";
+    return UNKNOWN_TIME_TEXT;
   }
   const hh = String(date.getUTCHours()).padStart(2, "0");
   const mm = String(date.getUTCMinutes()).padStart(2, "0");
@@ -318,6 +322,9 @@ class EmberclineHeatmapApp {
   private autoRefreshTimer: number | null = null;
   private autoRefreshIntervalMs = AUTO_REFRESH_INTERVAL_MS;
   private lastFetchAtMs: number | null = null;
+  private retryAfterUntilMs = 0;
+  /** The connection came back in a background tab and nothing has been fetched since. */
+  private reconnectedWhileHidden = false;
   private manualHoldTimer: number | null = null;
   private updatedFlashTimer: number | null = null;
   private copyState: "idle" | "copied" | "error" = "idle";
@@ -342,7 +349,6 @@ class EmberclineHeatmapApp {
   private resolutionLabelEl!: HTMLSpanElement;
   private resolutionGroupEl!: HTMLDivElement;
   private legendNoDataLabelEl!: HTMLSpanElement;
-  private totalSamplesEl!: HTMLSpanElement;
   private callerRegionEl!: HTMLSpanElement;
   private timeEl!: HTMLSpanElement;
   private refreshErrorEl!: HTMLSpanElement;
@@ -360,13 +366,11 @@ class EmberclineHeatmapApp {
   // Shared popover
   private popoverEl!: HTMLDivElement;
   private popoverRangeEl!: HTMLSpanElement;
-  private popoverRegionEl!: HTMLSpanElement;
+  private popoverRowNameEl!: HTMLSpanElement;
   private popoverHitLabelEl!: HTMLSpanElement;
   private popoverHitValEl!: HTMLSpanElement;
   private popoverSamplesLabelEl!: HTMLSpanElement;
   private popoverSamplesValEl!: HTMLSpanElement;
-  private popoverTrendLabelEl!: HTMLSpanElement;
-  private popoverTrendValEl!: HTMLSpanElement;
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -385,6 +389,7 @@ class EmberclineHeatmapApp {
     this.bindUnpinReservationLifecycle();
     this.bindGlobalDismiss();
     this.bindVisibilityLifecycle();
+    this.bindOnlineLifecycle();
     this.renderLocaleTexts();
     this.renderResolutionControls();
     this.renderViewState();
@@ -516,15 +521,12 @@ class EmberclineHeatmapApp {
     const meta = document.createElement("div");
     meta.className = "meta-info";
 
-    this.totalSamplesEl = document.createElement("span");
-    this.totalSamplesEl.className = "meta-samples";
-
     this.callerRegionEl = document.createElement("span");
     this.callerRegionEl.className = "meta-caller";
 
     this.timeEl = document.createElement("span");
     this.timeEl.className = "meta-time";
-    this.timeEl.textContent = "--:--:-- UTC";
+    this.timeEl.textContent = UNKNOWN_TIME_TEXT;
 
     this.refreshErrorEl = document.createElement("span");
     this.refreshErrorEl.className = "meta-refresh-error";
@@ -539,13 +541,7 @@ class EmberclineHeatmapApp {
       this.refreshErrorTextEl,
     );
 
-    appendNodes(
-      meta,
-      this.totalSamplesEl,
-      this.callerRegionEl,
-      this.timeEl,
-      this.refreshErrorEl,
-    );
+    appendNodes(meta, this.callerRegionEl, this.timeEl, this.refreshErrorEl);
     appendNodes(toolbar, resolutionControl, legend, meta);
 
     // Main content
@@ -598,9 +594,9 @@ class EmberclineHeatmapApp {
     popHead.className = "pop-head";
     this.popoverRangeEl = document.createElement("span");
     this.popoverRangeEl.className = "pop-range";
-    this.popoverRegionEl = document.createElement("span");
-    this.popoverRegionEl.className = "pop-region";
-    appendNodes(popHead, this.popoverRangeEl, this.popoverRegionEl);
+    this.popoverRowNameEl = document.createElement("span");
+    this.popoverRowNameEl.className = "pop-row-name";
+    appendNodes(popHead, this.popoverRangeEl, this.popoverRowNameEl);
 
     const popGrid = document.createElement("div");
     popGrid.className = "pop-grid";
@@ -628,11 +624,7 @@ class EmberclineHeatmapApp {
     this.popoverSamplesLabelEl = samplesLabel;
     this.popoverSamplesValEl = samplesVal;
 
-    const [trendRow, trendLabel, trendVal] = makePopRow();
-    this.popoverTrendLabelEl = trendLabel;
-    this.popoverTrendValEl = trendVal;
-
-    appendNodes(popGrid, hitRow, samplesRow, trendRow);
+    appendNodes(popGrid, hitRow, samplesRow);
     appendNodes(this.popoverEl, popHead, popGrid);
 
     appendNodes(shell, header, toolbar, main);
@@ -660,19 +652,16 @@ class EmberclineHeatmapApp {
 
   private isOnReservedPin(event: MouseEvent): boolean {
     const reserved = this.unpinReservation;
-    if (
-      reserved === null ||
-      !this.isPinnedAt(reserved.model, reserved.regionIdx, reserved.cellIdx)
-    ) {
+    if (reserved === null || !this.isPinnedAt(reserved)) {
       return false;
     }
-    const handle = this.requireModelSection(reserved.model);
-    const track = handle.trackEls[reserved.regionIdx];
+    const handle = this.requireHeatmap(reserved);
+    const track = handle.trackEls[reserved.rowIdx];
     if (!track) {
-      throw new Error(`Missing heatmap track at ${reserved.regionIdx}`);
+      throw new Error(`Missing heatmap track at ${reserved.rowIdx}`);
     }
     const rect = track.getBoundingClientRect();
-    const cellWidth = rect.width / handle.data.slotCount;
+    const cellWidth = rect.width / handle.slotCount;
     const left = rect.left + cellWidth * reserved.cellIdx;
     // Browsers floor click coordinates to whole pixels, unlike those of pointerdown.
     return (
@@ -728,11 +717,35 @@ class EmberclineHeatmapApp {
         this.lastFetchAtMs === null
           ? VISIBILITY_REFRESH_MIN_AGE_MS
           : now - this.lastFetchAtMs;
-      if (elapsed >= VISIBILITY_REFRESH_MIN_AGE_MS) {
+      const recovering =
+        this.reconnectedWhileHidden &&
+        (this.refreshError !== null || this.initialFetchError !== null) &&
+        this.canRefreshImmediately();
+      if (elapsed >= VISIBILITY_REFRESH_MIN_AGE_MS || recovering) {
         void this.fetchWeather("auto");
       } else {
         this.scheduleAutoRefresh();
       }
+    });
+  }
+
+  private bindOnlineLifecycle(): void {
+    window.addEventListener("online", () => {
+      if (this.canRefreshImmediately()) {
+        void this.fetchWeather("auto");
+      } else if (document.visibilityState !== "visible") {
+        this.reconnectedWhileHidden = true;
+      }
+    });
+  }
+
+  private canRefreshImmediately(): boolean {
+    return canRefreshImmediately({
+      resolutionInvalid: this.resolutionInvalid,
+      visibilityState: document.visibilityState,
+      userFetchActive: this.isUserFetchActive(),
+      nowMs: Date.now(),
+      retryAfterUntilMs: this.retryAfterUntilMs,
     });
   }
 
@@ -784,12 +797,16 @@ class EmberclineHeatmapApp {
     }
   }
 
-  private triggerUpdatedFlash(): void {
+  private clearUpdatedFlash(): void {
     if (this.updatedFlashTimer !== null) {
       window.clearTimeout(this.updatedFlashTimer);
       this.updatedFlashTimer = null;
     }
     this.timeEl.classList.remove("is-updated");
+  }
+
+  private triggerUpdatedFlash(): void {
+    this.clearUpdatedFlash();
     void this.timeEl.offsetWidth;
     this.timeEl.classList.add("is-updated");
     this.updatedFlashTimer = window.setTimeout(() => {
@@ -841,7 +858,7 @@ class EmberclineHeatmapApp {
   private renderLocaleTexts(): void {
     const msg = MESSAGES[this.locale];
 
-    // ui-prose-exception: 1797833927531-4e64d588
+    // ui-prose-exception: 1798167884723-02246e4f
     this.premiseEl.textContent = msg.premiseText;
 
     this.langGroupEl.setAttribute("aria-label", msg.langSwitchAria);
@@ -862,7 +879,6 @@ class EmberclineHeatmapApp {
 
     this.popoverHitLabelEl.textContent = msg.popoverHitRate;
     this.popoverSamplesLabelEl.textContent = msg.popoverSamples;
-    this.popoverTrendLabelEl.textContent = msg.popoverTrend;
     this.renderRefreshError();
   }
 
@@ -900,7 +916,6 @@ class EmberclineHeatmapApp {
 
     if (this.viewState.kind === "loading") {
       if (this.lastSnapshot === null) {
-        this.totalSamplesEl.textContent = "";
         this.callerRegionEl.textContent = "";
         this.clearModelsStack();
         const panel = document.createElement("div");
@@ -916,7 +931,8 @@ class EmberclineHeatmapApp {
     }
 
     if (this.viewState.kind === "error") {
-      this.totalSamplesEl.textContent = "";
+      this.clearUpdatedFlash();
+      this.timeEl.textContent = UNKNOWN_TIME_TEXT;
       this.callerRegionEl.textContent = "";
       this.clearModelsStack();
       const panel = document.createElement("div");
@@ -937,9 +953,6 @@ class EmberclineHeatmapApp {
     this.timeEl.textContent = formatUtcTimestamp(snap.generated_at);
 
     const summary = aggregateModelHeatmaps(snap, this.resolution);
-    this.totalSamplesEl.textContent = msg.formatSampleCount(
-      summary.totalSamples,
-    );
     this.callerRegionEl.textContent = msg.formatCallerRegion(
       snap.caller_region,
     );
@@ -991,15 +1004,22 @@ class EmberclineHeatmapApp {
     handle: ModelSectionHandle,
     model: ModelHeatmap,
   ): void {
-    const msg = MESSAGES[this.locale];
-    handle.data = model;
-    if (handle.samplesEl !== null) {
-      handle.samplesEl.textContent = msg.formatSampleCount(model.totalSamples);
+    for (const axis of HEATMAP_AXES) {
+      this.updateHeatmap(handle.heatmaps[axis], model.model, model.rows[axis]);
     }
-    const labelPrefix = model.model === null ? "" : `${model.model} `;
-    model.regions.forEach((regionData, regionIdx) => {
-      regionData.cells.forEach((cell, cellIdx) => {
-        const cellEl = requireCellEl(handle, regionIdx, cellIdx);
+  }
+
+  private updateHeatmap(
+    handle: HeatmapHandle,
+    model: string | null,
+    rows: readonly HeatmapRow[],
+  ): void {
+    const msg = MESSAGES[this.locale];
+    handle.rows = rows;
+    const labelPrefix = model === null ? "" : `${model} `;
+    rows.forEach((row, rowIdx) => {
+      row.cells.forEach((cell, cellIdx) => {
+        const cellEl = requireCellEl(handle, rowIdx, cellIdx);
         cellEl.classList.toggle("is-empty", cell.hitRate === null);
         if (cell.hitRate === null) {
           cellEl.style.removeProperty("--cell-rate");
@@ -1011,7 +1031,7 @@ class EmberclineHeatmapApp {
         }
         cellEl.setAttribute(
           "aria-label",
-          `${labelPrefix}${regionData.region} ${msg.formatGapRange(cell.gapStartMin, cell.gapEndMin)} ${this.formatCellRate(cell)} (${cell.hits}/${cell.total})`,
+          `${labelPrefix}${row.label} ${msg.formatGapRange(cell.gapStartMin, cell.gapEndMin)} ${this.formatCellRate(cell)} (${cell.hits}/${cell.total})`,
         );
       });
     });
@@ -1023,89 +1043,104 @@ class EmberclineHeatmapApp {
       : formatHitRatePercent(cell.hits, cell.total);
   }
 
-  private isPopoverAt(
-    model: string | null,
-    regionIdx: number,
-    cellIdx: number,
-  ): boolean {
+  private isPopoverAt(position: CellPosition): boolean {
     const selection = this.popoverSelection;
     return (
       selection !== null &&
-      selection.model === model &&
-      selection.regionIdx === regionIdx &&
-      selection.cellIdx === cellIdx
+      selection.model === position.model &&
+      selection.axis === position.axis &&
+      selection.rowIdx === position.rowIdx &&
+      selection.cellIdx === position.cellIdx
     );
   }
 
-  private isPinnedAt(
-    model: string | null,
-    regionIdx: number,
-    cellIdx: number,
-  ): boolean {
-    return (
-      this.popoverSelection?.pinned === true &&
-      this.isPopoverAt(model, regionIdx, cellIdx)
-    );
+  private isPinnedAt(position: CellPosition): boolean {
+    return this.popoverSelection?.pinned === true && this.isPopoverAt(position);
   }
 
   private createModelSection(model: ModelHeatmap): ModelSectionHandle {
-    const msg = MESSAGES[this.locale];
-
     const section = document.createElement("article");
     section.className = "model-section";
 
-    let samplesEl: HTMLElement | null = null;
     if (model.model !== null) {
       section.dataset.model = model.model;
-
-      const head = document.createElement("div");
-      head.className = "model-head";
 
       const nameEl = document.createElement("h2");
       nameEl.className = "model-name";
       nameEl.textContent = model.model;
-
-      samplesEl = document.createElement("span");
-      samplesEl.className = "model-samples";
-
-      appendNodes(head, nameEl, samplesEl);
-      section.appendChild(head);
+      section.appendChild(nameEl);
     }
+
+    const heatmaps = {
+      region: this.createHeatmap(model, "region"),
+      context: this.createHeatmap(model, "context"),
+    };
+    const pair = document.createElement("div");
+    pair.className = "heatmap-pair";
+    appendNodes(pair, ...HEATMAP_AXES.map((axis) => heatmaps[axis].blockEl));
+    section.appendChild(pair);
+
+    const handle: ModelSectionHandle = { sectionEl: section, heatmaps };
+    this.updateModelSection(handle, model);
+    return handle;
+  }
+
+  private createHeatmap(model: ModelHeatmap, axis: HeatmapAxis): HeatmapHandle {
+    const msg = MESSAGES[this.locale];
+    const rows = model.rows[axis];
+    const headingText = msg.axisHeadings[axis];
+
+    const block = document.createElement("section");
+    block.className = "heatmap-block";
+    block.dataset.axis = axis;
+
+    const heading = document.createElement("h3");
+    heading.className = "axis-heading";
+    heading.textContent = headingText;
 
     const grid = document.createElement("div");
     grid.className = "heatmap-grid";
     grid.setAttribute("role", "grid");
-    grid.setAttribute("aria-label", model.model ?? msg.unobservedGridAria);
+    grid.setAttribute(
+      "aria-label",
+      model.model === null ? headingText : `${model.model} ${headingText}`,
+    );
+    appendNodes(block, heading, grid);
 
     const trackEls: HTMLElement[] = [];
     const cellEls: HTMLDivElement[][] = [];
-    const handle: ModelSectionHandle = {
-      sectionEl: section,
-      samplesEl,
+    const handle: HeatmapHandle = {
+      blockEl: block,
       trackEls,
       cellEls,
-      data: model,
-      rovingRegionIdx: 0,
+      slotCount: model.slotCount,
+      rows,
+      rovingRowIdx: 0,
       rovingCellIdx: 0,
     };
-    const lastRegionIdx = model.regions.length - 1;
+    const lastRowIdx = rows.length - 1;
     const lastCellIdx = model.slotCount - 1;
+    const at = (rowIdx: number, cellIdx: number): CellPosition => ({
+      model: model.model,
+      axis,
+      rowIdx,
+      cellIdx,
+    });
 
-    const moveFocus = (nextRegionIdx: number, nextCellIdx: number): void => {
-      setRovingCell(handle, nextRegionIdx, nextCellIdx).focus();
-      this.showPopover(model.model, nextRegionIdx, nextCellIdx, false);
+    const moveFocus = (nextRowIdx: number, nextCellIdx: number): void => {
+      setRovingCell(handle, nextRowIdx, nextCellIdx).focus();
+      this.showPopover(at(nextRowIdx, nextCellIdx), false);
     };
 
-    model.regions.forEach((regionData, regionIdx) => {
+    rows.forEach((rowData, rowIdx) => {
       const row = document.createElement("div");
-      row.className = "region-row";
+      row.className = "heat-row";
       row.setAttribute("role", "row");
-      row.dataset.region = regionData.region;
 
-      const regionLabel = document.createElement("span");
-      regionLabel.className = "region-label";
-      regionLabel.setAttribute("role", "rowheader");
-      regionLabel.textContent = regionData.region;
+      const rowLabel = document.createElement("span");
+      rowLabel.className = "row-label";
+      rowLabel.setAttribute("role", "rowheader");
+      rowLabel.textContent = rowData.label;
 
       const track = document.createElement("div");
       track.className = "heat-track";
@@ -1115,21 +1150,21 @@ class EmberclineHeatmapApp {
 
       const rowCells: HTMLDivElement[] = [];
 
-      regionData.cells.forEach((_, cellIdx) => {
+      rowData.cells.forEach((_, cellIdx) => {
         const cellEl = document.createElement("div");
         cellEl.className = "heat-cell";
         cellEl.setAttribute("role", "gridcell");
-        cellEl.tabIndex = regionIdx === 0 && cellIdx === 0 ? 0 : -1;
+        cellEl.tabIndex = rowIdx === 0 && cellIdx === 0 ? 0 : -1;
 
         cellEl.addEventListener("focus", () => {
-          setRovingCell(handle, regionIdx, cellIdx);
+          setRovingCell(handle, rowIdx, cellIdx);
           if (!this.popoverSelection?.pinned) {
-            this.showPopover(model.model, regionIdx, cellIdx, false);
+            this.showPopover(at(rowIdx, cellIdx), false);
           }
         });
         cellEl.addEventListener("blur", () => {
           if (
-            this.isPopoverAt(model.model, regionIdx, cellIdx) &&
+            this.isPopoverAt(at(rowIdx, cellIdx)) &&
             !this.popoverSelection?.pinned
           ) {
             this.hidePopover();
@@ -1139,33 +1174,33 @@ class EmberclineHeatmapApp {
           switch (event.key) {
             case "ArrowRight":
               event.preventDefault();
-              moveFocus(regionIdx, Math.min(lastCellIdx, cellIdx + 1));
+              moveFocus(rowIdx, Math.min(lastCellIdx, cellIdx + 1));
               break;
             case "ArrowLeft":
               event.preventDefault();
-              moveFocus(regionIdx, Math.max(0, cellIdx - 1));
+              moveFocus(rowIdx, Math.max(0, cellIdx - 1));
               break;
             case "ArrowDown":
               event.preventDefault();
-              moveFocus(Math.min(lastRegionIdx, regionIdx + 1), cellIdx);
+              moveFocus(Math.min(lastRowIdx, rowIdx + 1), cellIdx);
               break;
             case "ArrowUp":
               event.preventDefault();
-              moveFocus(Math.max(0, regionIdx - 1), cellIdx);
+              moveFocus(Math.max(0, rowIdx - 1), cellIdx);
               break;
             case "Home":
               event.preventDefault();
-              moveFocus(regionIdx, 0);
+              moveFocus(rowIdx, 0);
               break;
             case "End":
               event.preventDefault();
-              moveFocus(regionIdx, lastCellIdx);
+              moveFocus(rowIdx, lastCellIdx);
               break;
             case "Enter":
             case " ":
               event.preventDefault();
               if (!event.repeat) {
-                this.togglePin(model.model, regionIdx, cellIdx);
+                this.togglePin(at(rowIdx, cellIdx));
               }
               break;
             case "Escape":
@@ -1198,16 +1233,12 @@ class EmberclineHeatmapApp {
         );
         scrubPointerId = event.pointerId;
         lastScrubIdx = idx;
-        if (this.isPinnedAt(model.model, regionIdx, idx)) {
+        if (this.isPinnedAt(at(rowIdx, idx))) {
           // The unpin waits for the click, which follows the focus of the same press.
-          this.unpinReservation = {
-            model: model.model,
-            regionIdx,
-            cellIdx: idx,
-          };
+          this.unpinReservation = at(rowIdx, idx);
         } else {
-          setRovingCell(handle, regionIdx, idx);
-          this.togglePin(model.model, regionIdx, idx);
+          setRovingCell(handle, rowIdx, idx);
+          this.togglePin(at(rowIdx, idx));
         }
         try {
           track.setPointerCapture(event.pointerId);
@@ -1226,14 +1257,14 @@ class EmberclineHeatmapApp {
           if (idx !== lastScrubIdx) {
             this.unpinReservation = null;
             lastScrubIdx = idx;
-            setRovingCell(handle, regionIdx, idx);
-            this.showPopover(model.model, regionIdx, idx, true);
+            setRovingCell(handle, rowIdx, idx);
+            this.showPopover(at(rowIdx, idx), true);
           }
           return;
         }
         if (event.pointerType === "mouse" && !this.popoverSelection?.pinned) {
-          if (!this.isPopoverAt(model.model, regionIdx, idx)) {
-            this.showPopover(model.model, regionIdx, idx, false);
+          if (!this.isPopoverAt(at(rowIdx, idx))) {
+            this.showPopover(at(rowIdx, idx), false);
           }
         }
       });
@@ -1268,13 +1299,14 @@ class EmberclineHeatmapApp {
           this.popoverSelection !== null &&
           !this.popoverSelection.pinned &&
           this.popoverSelection.model === model.model &&
-          this.popoverSelection.regionIdx === regionIdx
+          this.popoverSelection.axis === axis &&
+          this.popoverSelection.rowIdx === rowIdx
         ) {
           this.hidePopover();
         }
       });
 
-      appendNodes(row, regionLabel, track);
+      appendNodes(row, rowLabel, track);
       grid.appendChild(row);
     });
 
@@ -1295,44 +1327,36 @@ class EmberclineHeatmapApp {
     appendNodes(axisRow, axisSpacer, axisTicks);
     grid.appendChild(axisRow);
 
-    const axisCaptionRow = document.createElement("div");
-    axisCaptionRow.className = "axis-caption-row";
-    axisCaptionRow.setAttribute("aria-hidden", "true");
-    const axisCaptionSpacer = document.createElement("span");
-    const axisCaption = document.createElement("span");
-    axisCaption.className = "axis-caption";
-    axisCaption.textContent = msg.axisLabel;
-    appendNodes(axisCaptionRow, axisCaptionSpacer, axisCaption);
-    grid.appendChild(axisCaptionRow);
+    // Both heatmaps share the time scale, so only the last one names it.
+    if (axis === HEATMAP_AXES.at(-1)) {
+      const axisCaptionRow = document.createElement("div");
+      axisCaptionRow.className = "axis-caption-row";
+      axisCaptionRow.setAttribute("aria-hidden", "true");
+      const axisCaptionSpacer = document.createElement("span");
+      const axisCaption = document.createElement("span");
+      axisCaption.className = "axis-caption";
+      axisCaption.textContent = msg.axisLabel;
+      appendNodes(axisCaptionRow, axisCaptionSpacer, axisCaption);
+      grid.appendChild(axisCaptionRow);
+    }
 
-    section.appendChild(grid);
-    this.updateModelSection(handle, model);
     return handle;
   }
 
-  private showPopover(
-    model: string | null,
-    regionIdx: number,
-    cellIdx: number,
-    pinned: boolean,
-  ): void {
-    if (!this.isPopoverAt(model, regionIdx, cellIdx)) {
+  private showPopover(position: CellPosition, pinned: boolean): void {
+    if (!this.isPopoverAt(position)) {
       this.selectedCellEl()?.classList.remove("is-selected");
     }
-    this.popoverSelection = { model, regionIdx, cellIdx, pinned };
+    this.popoverSelection = { ...position, pinned };
     this.renderPopover();
   }
 
   /** The one pin rule for mouse, touch and keyboard: pin this cell, or close it if pinned. */
-  private togglePin(
-    model: string | null,
-    regionIdx: number,
-    cellIdx: number,
-  ): void {
-    if (this.isPinnedAt(model, regionIdx, cellIdx)) {
+  private togglePin(position: CellPosition): void {
+    if (this.isPinnedAt(position)) {
       this.hidePopover();
     } else {
-      this.showPopover(model, regionIdx, cellIdx, true);
+      this.showPopover(position, true);
     }
   }
 
@@ -1342,18 +1366,18 @@ class EmberclineHeatmapApp {
       return null;
     }
     return requireCellEl(
-      this.requireModelSection(selection.model),
-      selection.regionIdx,
+      this.requireHeatmap(selection),
+      selection.rowIdx,
       selection.cellIdx,
     );
   }
 
-  private requireModelSection(model: string | null): ModelSectionHandle {
+  private requireHeatmap({ model, axis }: CellPosition): HeatmapHandle {
     const handle = this.modelSections.get(model);
     if (!handle) {
       throw new Error(`Missing model section: ${model}`);
     }
-    return handle;
+    return handle.heatmaps[axis];
   }
 
   /** Writes the selected cell's latest values into the popover and places it at the cell. */
@@ -1362,12 +1386,11 @@ class EmberclineHeatmapApp {
     if (selection === null) {
       return;
     }
-    const handle = this.requireModelSection(selection.model);
-    const regionData = handle.data.regions[selection.regionIdx];
-    const cell = regionData?.cells[selection.cellIdx];
-    if (!regionData || !cell) {
+    const row = this.requireHeatmap(selection).rows[selection.rowIdx];
+    const cell = row?.cells[selection.cellIdx];
+    if (!row || !cell) {
       throw new Error(
-        `Missing heatmap data at (${selection.regionIdx}, ${selection.cellIdx})`,
+        `Missing heatmap data at (${selection.rowIdx}, ${selection.cellIdx})`,
       );
     }
     this.selectedCellEl()?.classList.add("is-selected");
@@ -1376,12 +1399,9 @@ class EmberclineHeatmapApp {
       cell.gapStartMin,
       cell.gapEndMin,
     );
-    this.popoverRegionEl.textContent = regionData.region;
+    this.popoverRowNameEl.textContent = row.label;
     this.popoverHitValEl.textContent = this.formatCellRate(cell);
     this.popoverSamplesValEl.textContent = `${cell.hits} / ${cell.total}`;
-    this.popoverTrendValEl.textContent = formatTrendDeltaPoints(
-      cell.trendDelta,
-    );
 
     this.popoverEl.hidden = false;
     this.positionPopover();
@@ -1432,6 +1452,7 @@ class EmberclineHeatmapApp {
     const controller = new AbortController();
     this.activeFetch = { trigger, controller };
     this.lastFetchAtMs = Date.now();
+    this.reconnectedWhileHidden = false;
     this.scheduleAutoRefresh();
     if (trigger !== "auto") {
       this.restartManualHold(trigger);
@@ -1464,6 +1485,7 @@ class EmberclineHeatmapApp {
       this.initialFetchError = null;
       this.refreshError = null;
       this.autoRefreshIntervalMs = AUTO_REFRESH_INTERVAL_MS;
+      this.retryAfterUntilMs = 0;
       this.scheduleAutoRefresh();
       this.viewState = { kind: "ready", snapshot };
       this.renderRefreshError();
@@ -1478,10 +1500,21 @@ class EmberclineHeatmapApp {
       const status = err instanceof HttpResponseError ? err.status : null;
       const retryAfterSeconds =
         err instanceof HttpResponseError ? err.retryAfterSeconds : null;
-      this.autoRefreshIntervalMs =
-        computeAutoRefreshIntervalMs(retryAfterSeconds);
+      const nowMs = Date.now();
+      if (retryAfterSeconds === null) {
+        this.autoRefreshIntervalMs = AUTO_REFRESH_INTERVAL_MS;
+        this.retryAfterUntilMs = 0;
+      } else {
+        const waitMs = computeRetryAfterWaitMs(retryAfterSeconds);
+        this.autoRefreshIntervalMs = Math.max(AUTO_REFRESH_INTERVAL_MS, waitMs);
+        this.retryAfterUntilMs = nowMs + waitMs;
+      }
       this.scheduleAutoRefresh();
-      if (this.lastSnapshot === null) {
+      if (
+        this.lastSnapshot === null ||
+        isSnapshotStale(this.lastSnapshot.generated_at, nowMs)
+      ) {
+        this.lastSnapshot = null;
         this.initialFetchError = { status };
         this.refreshError = null;
         this.viewState = { kind: "error", detail: "" };

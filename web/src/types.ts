@@ -1,4 +1,6 @@
 export type CoarseRegion = "APAC" | "NAM" | "EUR" | "OTHER";
+export type ContextTokensBand =
+  "0_32k" | "32k_128k" | "128k_256k" | "256k_plus";
 export type Locale = "en" | "ja";
 export type ResolutionMinutes = 1 | 2 | 5 | 10;
 
@@ -16,23 +18,32 @@ export const COARSE_REGIONS: readonly CoarseRegion[] = [
   "OTHER",
 ] as const;
 
+/** Ranges of the total input tokens of the previous turn, in ascending order. */
+export const CONTEXT_TOKENS_BANDS: readonly ContextTokensBand[] = [
+  "0_32k",
+  "32k_128k",
+  "128k_256k",
+  "256k_plus",
+] as const;
+
 export interface WeatherBucket {
   gap_min_seconds: number;
   gap_max_seconds: number;
   hits: number;
   total: number;
-  earlier_hits: number;
-  earlier_total: number;
-  recent_hits: number;
-  recent_total: number;
   hit_rate: number | null;
-  trend_delta: number | null;
 }
 
 export interface WeatherSeries {
   model: string;
   region: CoarseRegion;
-  route: string;
+  total_samples: number;
+  buckets: WeatherBucket[];
+}
+
+export interface WeatherContextSeries {
+  model: string;
+  context_tokens_band: ContextTokensBand;
   total_samples: number;
   buckets: WeatherBucket[];
 }
@@ -44,19 +55,18 @@ export interface WeatherSnapshot {
   filters: {
     model: string | null;
     region: CoarseRegion | null;
-    route: string | null;
     gap_seconds: number | null;
     gap_bucket_seconds: [number, number] | null;
   };
   caller_region: CoarseRegion;
   available_models: string[];
   available_regions: CoarseRegion[];
-  available_routes: string[];
   total_samples: number;
   evicted_samples: number;
+  evicted_context_samples: number;
   gap_hit_rate: number | null;
-  gap_trend_delta: number | null;
   series: WeatherSeries[];
+  context_series: WeatherContextSeries[];
 }
 
 export type ViewState =
@@ -72,6 +82,10 @@ function isCoarseRegion(value: unknown): value is CoarseRegion {
   return (
     value === "APAC" || value === "NAM" || value === "EUR" || value === "OTHER"
   );
+}
+
+function isContextTokensBand(value: unknown): value is ContextTokensBand {
+  return CONTEXT_TOKENS_BANDS.some((band) => band === value);
 }
 
 function isNullableNumber(value: unknown): value is number | null {
@@ -98,30 +112,14 @@ function parseBucket(raw: unknown, index: number): WeatherBucket {
   if (!isRecord(raw)) {
     throw new Error(`Invalid bucket at index ${index}: expected object`);
   }
-  const {
-    gap_min_seconds,
-    gap_max_seconds,
-    hits,
-    total,
-    earlier_hits,
-    earlier_total,
-    recent_hits,
-    recent_total,
-    hit_rate,
-    trend_delta,
-  } = raw;
+  const { gap_min_seconds, gap_max_seconds, hits, total, hit_rate } = raw;
   if (
     !isNonNegativeInteger(gap_min_seconds) ||
     !isNonNegativeInteger(gap_max_seconds) ||
     gap_max_seconds <= gap_min_seconds ||
     !isNonNegativeInteger(hits) ||
     !isNonNegativeInteger(total) ||
-    !isNonNegativeInteger(earlier_hits) ||
-    !isNonNegativeInteger(earlier_total) ||
-    !isNonNegativeInteger(recent_hits) ||
-    !isNonNegativeInteger(recent_total) ||
-    !isNullableNumber(hit_rate) ||
-    !isNullableNumber(trend_delta)
+    !isNullableNumber(hit_rate)
   ) {
     throw new Error(`Invalid bucket fields at index ${index}`);
   }
@@ -130,12 +128,7 @@ function parseBucket(raw: unknown, index: number): WeatherBucket {
     gap_max_seconds,
     hits,
     total,
-    earlier_hits,
-    earlier_total,
-    recent_hits,
-    recent_total,
     hit_rate,
-    trend_delta,
   };
 }
 
@@ -143,11 +136,10 @@ function parseSeries(raw: unknown, index: number): WeatherSeries {
   if (!isRecord(raw)) {
     throw new Error(`Invalid series at index ${index}: expected object`);
   }
-  const { model, region, route, total_samples, buckets } = raw;
+  const { model, region, total_samples, buckets } = raw;
   if (
     typeof model !== "string" ||
     !isCoarseRegion(region) ||
-    typeof route !== "string" ||
     !isNonNegativeInteger(total_samples) ||
     !Array.isArray(buckets)
   ) {
@@ -157,7 +149,30 @@ function parseSeries(raw: unknown, index: number): WeatherSeries {
   return {
     model,
     region,
-    route,
+    total_samples,
+    buckets: buckets.map((bucket, bucketIdx) => parseBucket(bucket, bucketIdx)),
+  };
+}
+
+function parseContextSeries(raw: unknown, index: number): WeatherContextSeries {
+  if (!isRecord(raw)) {
+    throw new Error(
+      `Invalid context series at index ${index}: expected object`,
+    );
+  }
+  const { model, context_tokens_band, total_samples, buckets } = raw;
+  if (
+    typeof model !== "string" ||
+    !isContextTokensBand(context_tokens_band) ||
+    !isNonNegativeInteger(total_samples) ||
+    !Array.isArray(buckets)
+  ) {
+    throw new Error(`Invalid context series metadata at index ${index}`);
+  }
+
+  return {
+    model,
+    context_tokens_band,
     total_samples,
     buckets: buckets.map((bucket, bucketIdx) => parseBucket(bucket, bucketIdx)),
   };
@@ -175,12 +190,12 @@ export function parseWeatherSnapshot(raw: unknown): WeatherSnapshot {
     caller_region,
     available_models,
     available_regions,
-    available_routes,
     total_samples,
     evicted_samples,
+    evicted_context_samples,
     gap_hit_rate,
-    gap_trend_delta,
     series,
+    context_series,
   } = raw;
 
   if (
@@ -191,25 +206,23 @@ export function parseWeatherSnapshot(raw: unknown): WeatherSnapshot {
     !isCoarseRegion(caller_region) ||
     !Array.isArray(available_models) ||
     !Array.isArray(available_regions) ||
-    !Array.isArray(available_routes) ||
     !isNonNegativeInteger(total_samples) ||
     !isNonNegativeInteger(evicted_samples) ||
+    !isNonNegativeInteger(evicted_context_samples) ||
     !isNullableNumber(gap_hit_rate) ||
-    !isNullableNumber(gap_trend_delta) ||
-    !Array.isArray(series)
+    !Array.isArray(series) ||
+    !Array.isArray(context_series)
   ) {
     throw new Error("Invalid weather payload: missing required fields");
   }
 
   const filterModel = filters.model;
   const filterRegion = filters.region;
-  const filterRoute = filters.route;
   const filterGapSeconds = filters.gap_seconds;
   const filterGapBucketSeconds = filters.gap_bucket_seconds;
   if (
     (filterModel !== null && typeof filterModel !== "string") ||
     (filterRegion !== null && !isCoarseRegion(filterRegion)) ||
-    (filterRoute !== null && typeof filterRoute !== "string") ||
     (filterGapSeconds !== null && !isNonNegativeInteger(filterGapSeconds)) ||
     (filterGapBucketSeconds !== null &&
       !isGapBucketSeconds(filterGapBucketSeconds)) ||
@@ -224,9 +237,6 @@ export function parseWeatherSnapshot(raw: unknown): WeatherSnapshot {
   if (!available_regions.every(isCoarseRegion)) {
     throw new Error("Invalid weather payload: malformed available_regions");
   }
-  if (!available_routes.every((r): r is string => typeof r === "string")) {
-    throw new Error("Invalid weather payload: malformed available_routes");
-  }
 
   return {
     generated_at,
@@ -235,18 +245,19 @@ export function parseWeatherSnapshot(raw: unknown): WeatherSnapshot {
     filters: {
       model: filterModel,
       region: filterRegion,
-      route: filterRoute,
       gap_seconds: filterGapSeconds,
       gap_bucket_seconds: filterGapBucketSeconds,
     },
     caller_region,
     available_models,
     available_regions,
-    available_routes,
     total_samples,
     evicted_samples,
+    evicted_context_samples,
     gap_hit_rate,
-    gap_trend_delta,
     series: series.map((item, idx) => parseSeries(item, idx)),
+    context_series: context_series.map((item, idx) =>
+      parseContextSeries(item, idx),
+    ),
   };
 }

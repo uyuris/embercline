@@ -430,11 +430,12 @@ async function handlePostObservation(
       observations,
       query,
       caller_region: callerRegion,
+      source: clientIp,
     }),
   });
 
   const checked = await handleDoCircuitTripIfNeeded(doResponse, nowMs, cache);
-  if (checked.status === 503) {
+  if (checked.status === 503 || checked.status === 429) {
     return checked;
   }
 

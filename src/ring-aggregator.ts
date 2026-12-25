@@ -1,25 +1,35 @@
 import { gapMinuteFromSeconds } from "./normalize.ts";
-import type {
-  CoarseRegion,
-  NormalizedObservation,
-  ObservationResponse,
-  WeatherBucket,
-  WeatherQuery,
-  WeatherSeries,
-  WeatherSnapshot,
+import {
+  CONTEXT_TOKENS_BANDS,
+  type CoarseRegion,
+  type ContextTokensBand,
+  type NormalizedObservation,
+  type ObservationResponse,
+  type WeatherBucket,
+  type WeatherContextSeries,
+  type WeatherQuery,
+  type WeatherSeries,
+  type WeatherSnapshot,
 } from "./types.ts";
 
 export const RING_SLOT_COUNT = 60;
 export const MAX_ACTIVE_MODELS = 64;
-export const MAX_ACTIVE_ROUTES = 32;
-export const MAX_KEYS_PER_SLOT = 1024;
+/** Limit on the items of the whole ring. An item is one key of either kind counted in one minute. */
+export const MAX_ACTIVE_KEYS = 4096;
 export const MIN_PUBLIC_SERIES_SAMPLES = 1;
+
+type RingCounts = Record<string, [hits: number, total: number]>;
 
 export interface RingSlot {
   minuteEpoch: number;
-  counts: Record<string, [number, number]>;
-  /** Observations of this minute removed by the cardinality limits. */
+  /** Every observation, by `model|region|gap_minute`. */
+  counts: RingCounts;
+  /** Observations with a band once more, by `model|context_tokens_band|gap_minute`. */
+  contextCounts: RingCounts;
+  /** Observations of this minute removed from `counts` by the cardinality limits. */
   evictedSamples: number;
+  /** Observations of this minute removed from `contextCounts` by the cardinality limits. */
+  evictedContextSamples: number;
 }
 
 export interface InternalRingPayload {
@@ -27,11 +37,9 @@ export interface InternalRingPayload {
   slots: Array<RingSlot | null>;
 }
 
-export interface RecordRingObservationOptions {
+export interface RecordRingObservationsOptions {
   maxActiveModels?: number;
-  maxActiveRoutes?: number;
-  maxKeysPerSlot?: number;
-  onSlotMutated?: (slotIndex: number) => void;
+  maxActiveKeys?: number;
 }
 
 export interface BuildWeatherSnapshotOptions {
@@ -41,10 +49,6 @@ export interface BuildWeatherSnapshotOptions {
 interface BucketAccumulator {
   hits: number;
   total: number;
-  earlierHits: number;
-  earlierTotal: number;
-  recentHits: number;
-  recentTotal: number;
 }
 
 function round4(value: number): number {
@@ -81,43 +85,48 @@ export function parseMinSeriesSamples(raw: string | undefined): number {
   );
 }
 
-function isValidSlotCounts(
-  value: unknown,
-): value is Record<string, [number, number]> {
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Checks one `model|region|gap_minute` or `model|context_tokens_band|gap_minute` key and its `[hits, total]`. */
+function isValidCount(key: string, pair: unknown): pair is [number, number] {
+  const parts = key.split("|");
+  if (parts.length !== 3) {
     return false;
   }
-  for (const [key, pair] of Object.entries(value as Record<string, unknown>)) {
-    const parts = key.split("|");
-    if (parts.length !== 4) {
-      return false;
-    }
-    const gapMinute = Number(parts[3]);
-    if (
-      !Number.isInteger(gapMinute) ||
-      gapMinute < 0 ||
-      gapMinute >= RING_SLOT_COUNT
-    ) {
-      return false;
-    }
-    if (!Array.isArray(pair) || pair.length !== 2) {
-      return false;
-    }
-    const hits = pair[0];
-    const total = pair[1];
-    if (
-      typeof hits !== "number" ||
-      typeof total !== "number" ||
-      !Number.isInteger(hits) ||
-      !Number.isInteger(total) ||
-      hits < 0 ||
-      total < 0 ||
-      hits > total
-    ) {
-      return false;
-    }
+  const gapMinute = Number(parts[2]);
+  if (
+    !Number.isInteger(gapMinute) ||
+    gapMinute < 0 ||
+    gapMinute >= RING_SLOT_COUNT
+  ) {
+    return false;
   }
-  return true;
+  if (!Array.isArray(pair) || pair.length !== 2) {
+    return false;
+  }
+  const hits = pair[0];
+  const total = pair[1];
+  return (
+    typeof hits === "number" &&
+    typeof total === "number" &&
+    Number.isInteger(hits) &&
+    Number.isInteger(total) &&
+    hits >= 0 &&
+    hits <= total
+  );
+}
+
+function isValidSlotCounts(value: unknown): value is RingCounts {
+  return (
+    isPlainObject(value) &&
+    Object.entries(value).every(([key, pair]) => isValidCount(key, pair))
+  );
+}
+
+function isEvictedCount(value: unknown): value is number {
+  return Number.isSafeInteger(value) && (value as number) >= 0;
 }
 
 export function isValidRingSlot(value: unknown): value is RingSlot {
@@ -129,10 +138,33 @@ export function isValidRingSlot(value: unknown): value is RingSlot {
     typeof obj.minuteEpoch === "number" &&
     Number.isInteger(obj.minuteEpoch) &&
     isValidSlotCounts(obj.counts) &&
-    typeof obj.evictedSamples === "number" &&
-    Number.isSafeInteger(obj.evictedSamples) &&
-    obj.evictedSamples >= 0
+    isValidSlotCounts(obj.contextCounts) &&
+    isEvictedCount(obj.evictedSamples) &&
+    isEvictedCount(obj.evictedContextSamples)
   );
+}
+
+function withoutInvalidCounts(counts: Record<string, unknown>) {
+  return Object.fromEntries(
+    Object.entries(counts).filter(([key, pair]) => isValidCount(key, pair)),
+  );
+}
+
+/** Reads one saved slot without its invalid counts, or null if the slot itself is invalid. */
+export function restoreRingSlot(value: unknown): RingSlot | null {
+  if (
+    !isPlainObject(value) ||
+    !isPlainObject(value.counts) ||
+    !isPlainObject(value.contextCounts)
+  ) {
+    return null;
+  }
+  const slot = {
+    ...value,
+    counts: withoutInvalidCounts(value.counts),
+    contextCounts: withoutInvalidCounts(value.contextCounts),
+  };
+  return isValidRingSlot(slot) ? slot : null;
 }
 
 export function isValidInternalRingPayload(
@@ -162,10 +194,6 @@ export function createEmptyRingSlots(): Array<RingSlot | null> {
   return Array.from({ length: RING_SLOT_COUNT }, () => null);
 }
 
-export function makeCounterKey(obs: NormalizedObservation): string {
-  return `${obs.model}|${obs.region}|${obs.route}|${obs.gap_minute}`;
-}
-
 function gapBucketSeconds(
   bucketIndex: number,
   resolutionMinutes: number,
@@ -191,248 +219,414 @@ export function buildObservationResponse(
     region: lastObs.region,
     interpreted: observations.map((obs) => ({
       model: obs.model,
-      route: obs.route,
       region: obs.region,
       gap_seconds: obs.gap_seconds,
       gap_bucket_seconds: gapBucketSeconds(obs.gap_minute, 1),
       cache_hit: obs.cache_hit,
-      read_ratio_band: obs.read_ratio_band,
+      context_tokens_band: obs.context_tokens_band,
     })),
   };
 }
 
 interface LfuEntry {
+  name: string;
   total: number;
   lastMinute: number;
 }
 
-function recordLfuStat(
-  map: Map<string, LfuEntry>,
-  name: string,
-  total: number,
-  minuteEpoch: number,
-): void {
-  const prev = map.get(name);
-  if (prev) {
-    prev.total += total;
-    if (minuteEpoch > prev.lastMinute) {
-      prev.lastMinute = minuteEpoch;
+/** Eviction order: fewest observations, then the oldest last observation, then name. */
+function isEvictedBefore(a: LfuEntry, b: LfuEntry): boolean {
+  if (a.total !== b.total) {
+    return a.total < b.total;
+  }
+  if (a.lastMinute !== b.lastMinute) {
+    return a.lastMinute < b.lastMinute;
+  }
+  return a.name.localeCompare(b.name) < 0;
+}
+
+/** The two kinds of items, named after the counts of a slot that hold them. */
+type CountsName = "counts" | "contextCounts";
+
+interface RingItem {
+  slot: RingSlot;
+  countsName: CountsName;
+  key: string;
+  model: string;
+  evicted: boolean;
+}
+
+function samplesOf({ slot, countsName, key }: RingItem): number {
+  return (slot[countsName][key] as [number, number])[1];
+}
+
+interface HeapEntry extends LfuEntry {
+  item: RingItem;
+}
+
+/** Binary heap whose first entry is the next one to evict. */
+class EvictionHeap {
+  private readonly entries: HeapEntry[] = [];
+
+  push(entry: HeapEntry): void {
+    const { entries } = this;
+    let i = entries.length;
+    while (i > 0) {
+      const parentIndex = (i - 1) >> 1;
+      const parent = entries[parentIndex] as HeapEntry;
+      if (!isEvictedBefore(entry, parent)) {
+        break;
+      }
+      entries[i] = parent;
+      i = parentIndex;
     }
-  } else {
-    map.set(name, { total, lastMinute: minuteEpoch });
+    entries[i] = entry;
+  }
+
+  pop(): HeapEntry | undefined {
+    const { entries } = this;
+    const first = entries[0];
+    const last = entries.pop();
+    if (last === undefined || entries.length === 0) {
+      return first;
+    }
+    let i = 0;
+    while (true) {
+      let childIndex = 2 * i + 1;
+      if (childIndex >= entries.length) {
+        break;
+      }
+      const right = entries[childIndex + 1];
+      if (
+        right !== undefined &&
+        isEvictedBefore(right, entries[childIndex] as HeapEntry)
+      ) {
+        childIndex += 1;
+      }
+      const child = entries[childIndex] as HeapEntry;
+      if (!isEvictedBefore(child, last)) {
+        break;
+      }
+      entries[i] = child;
+      i = childIndex;
+    }
+    entries[i] = last;
+    return first;
   }
 }
 
-function findLfuVictim(stats: ReadonlyMap<string, LfuEntry>): string | null {
-  let victim: string | null = null;
-  let victimStat: LfuEntry | null = null;
-  for (const [name, stat] of stats) {
-    if (
-      victim === null ||
-      victimStat === null ||
-      stat.total < victimStat.total ||
-      (stat.total === victimStat.total &&
-        stat.lastMinute < victimStat.lastMinute) ||
-      (stat.total === victimStat.total &&
-        stat.lastMinute === victimStat.lastMinute &&
-        name.localeCompare(victim) < 0)
-    ) {
-      victim = name;
-      victimStat = stat;
+/** The items of one model. Its samples are those of `counts`, which holds every observation. */
+class ModelItems {
+  readonly items = new Set<RingItem>();
+  private total = 0;
+  private readonly minuteTotals = new Map<number, number>();
+
+  addSamples(minuteEpoch: number, samples: number): void {
+    this.total += samples;
+    const minuteTotal = (this.minuteTotals.get(minuteEpoch) ?? 0) + samples;
+    if (minuteTotal === 0) {
+      this.minuteTotals.delete(minuteEpoch);
+    } else {
+      this.minuteTotals.set(minuteEpoch, minuteTotal);
     }
   }
-  return victim;
-}
 
-/** Removes a counter from its slot and adds its observations to that slot's evicted count. */
-function evictEntry(slot: RingSlot, key: string): void {
-  slot.evictedSamples += slot.counts[key]?.[1] ?? 0;
-  delete slot.counts[key];
+  lfuEntry(name: string): LfuEntry {
+    return {
+      name,
+      total: this.total,
+      lastMinute: Math.max(...this.minuteTotals.keys()),
+    };
+  }
 }
 
 /**
- * Counts an observation in the minute it occurred (`age_seconds` before it was received).
- * A minute older than the ring goes to the oldest one, so it never reuses the slot of the
- * minute of receipt.
+ * Totals of every item in the ring, kept up to date while one request is recorded, so
+ * that the ring is scanned once per request and not once per observation.
  */
-export function recordRingObservation(
+class RingIndex {
+  private readonly models = new Map<string, ModelItems>();
+  private itemCount = 0;
+  private heap: EvictionHeap | null = null;
+
+  constructor(slots: ReadonlyArray<RingSlot | null>) {
+    for (const slot of slots) {
+      if (!slot) {
+        continue;
+      }
+      for (const countsName of ["counts", "contextCounts"] as const) {
+        for (const key of Object.keys(slot[countsName])) {
+          // slice() instead of split(): this runs for every item of a full ring.
+          this.addItem(slot, countsName, key, key.slice(0, key.indexOf("|")));
+        }
+      }
+    }
+  }
+
+  /** Follows an item added to the counts of a slot. */
+  addItem(
+    slot: RingSlot,
+    countsName: CountsName,
+    key: string,
+    model: string,
+  ): void {
+    const item: RingItem = { slot, countsName, key, model, evicted: false };
+    this.itemCount += 1;
+    let modelItems = this.models.get(model);
+    if (!modelItems) {
+      modelItems = new ModelItems();
+      this.models.set(model, modelItems);
+    }
+    modelItems.items.add(item);
+    if (countsName === "counts") {
+      modelItems.addSamples(slot.minuteEpoch, samplesOf(item));
+    }
+    if (this.heap) {
+      this.pushToHeap(this.heap, item);
+    }
+  }
+
+  /** Follows an observation added to an item of `counts` that is already in the ring. */
+  addSample(model: string, minuteEpoch: number): void {
+    this.models.get(model)?.addSamples(minuteEpoch, 1);
+  }
+
+  /** Evicts whole models until `model` fits. */
+  makeRoomForModel(model: string, limit: number): void {
+    const { models } = this;
+    if (models.has(model)) {
+      return;
+    }
+    while (models.size >= limit) {
+      let victim: LfuEntry | null = null;
+      for (const [name, modelItems] of models) {
+        const entry = modelItems.lfuEntry(name);
+        if (victim === null || isEvictedBefore(entry, victim)) {
+          victim = entry;
+        }
+      }
+      const victimItems = models.get((victim as LfuEntry).name) as ModelItems;
+      for (const item of [...victimItems.items]) {
+        this.evict(item);
+      }
+    }
+  }
+
+  /** Evicts single items until one more item fits. */
+  makeRoomForItem(limit: number): void {
+    if (this.itemCount < limit) {
+      return;
+    }
+    if (this.heap === null) {
+      this.heap = new EvictionHeap();
+      for (const { items } of this.models.values()) {
+        for (const item of items) {
+          this.pushToHeap(this.heap, item);
+        }
+      }
+    }
+    while (this.itemCount >= limit) {
+      const entry = this.heap.pop();
+      if (entry === undefined) {
+        throw new Error("The eviction heap does not hold every ring item");
+      }
+      const { item } = entry;
+      if (item.evicted) {
+        continue;
+      }
+      if (entry.total === samplesOf(item)) {
+        this.evict(item);
+      } else {
+        // Observations were added after the entry was pushed.
+        this.pushToHeap(this.heap, item);
+      }
+    }
+  }
+
+  private pushToHeap(heap: EvictionHeap, item: RingItem): void {
+    heap.push({
+      item,
+      name: item.key,
+      total: samplesOf(item),
+      lastMinute: item.slot.minuteEpoch,
+    });
+  }
+
+  /** Removes an item and adds its observations to the evicted count of its minute. */
+  private evict(item: RingItem): void {
+    const { slot, countsName, key } = item;
+    const samples = samplesOf(item);
+    delete slot[countsName][key];
+    item.evicted = true;
+    this.itemCount -= 1;
+    const modelItems = this.models.get(item.model) as ModelItems;
+    modelItems.items.delete(item);
+    if (countsName === "counts") {
+      slot.evictedSamples += samples;
+      modelItems.addSamples(slot.minuteEpoch, -samples);
+    } else {
+      slot.evictedContextSamples += samples;
+    }
+    if (modelItems.items.size === 0) {
+      this.models.delete(item.model);
+    }
+  }
+}
+
+export function ringSlotIndex(minuteEpoch: number): number {
+  return ((minuteEpoch % RING_SLOT_COUNT) + RING_SLOT_COUNT) % RING_SLOT_COUNT;
+}
+
+/** Empties every slot outside the 60 minutes that end with `currentMinute`. */
+export function dropInactiveSlots(
   slots: Array<RingSlot | null>,
-  obs: NormalizedObservation,
+  currentMinute: number,
+): void {
+  for (const [i, slot] of slots.entries()) {
+    if (
+      slot &&
+      (slot.minuteEpoch <= currentMinute - RING_SLOT_COUNT ||
+        slot.minuteEpoch > currentMinute)
+    ) {
+      slots[i] = null;
+    }
+  }
+}
+
+/**
+ * Counts the observations of one request, each by region and, with a band, once more by
+ * `context_tokens_band`, in the minute it occurred (`age_seconds`
+ * before it was received). A minute older than the ring goes to the oldest one, so it never
+ * reuses the slot of the minute of receipt.
+ */
+export function recordRingObservations(
+  slots: Array<RingSlot | null>,
+  observations: readonly NormalizedObservation[],
   receivedEpochSeconds: number,
-  options?: RecordRingObservationOptions,
-): number {
+  options?: RecordRingObservationsOptions,
+): void {
   const maxActiveModels = validatePositiveInt(
     options?.maxActiveModels ?? MAX_ACTIVE_MODELS,
     "maxActiveModels",
   );
-  const maxActiveRoutes = validatePositiveInt(
-    options?.maxActiveRoutes ?? MAX_ACTIVE_ROUTES,
-    "maxActiveRoutes",
-  );
-  const maxKeysPerSlot = validatePositiveInt(
-    options?.maxKeysPerSlot ?? MAX_KEYS_PER_SLOT,
-    "maxKeysPerSlot",
+  const maxActiveKeys = validatePositiveInt(
+    options?.maxActiveKeys ?? MAX_ACTIVE_KEYS,
+    "maxActiveKeys",
   );
 
   const currentMinute = Math.floor(receivedEpochSeconds / 60);
-  const minRingMinute = currentMinute - (RING_SLOT_COUNT - 1);
-  const targetMinute = Math.max(
-    minRingMinute,
-    Math.floor((receivedEpochSeconds - obs.age_seconds) / 60),
-  );
-  const slotIndex =
-    ((targetMinute % RING_SLOT_COUNT) + RING_SLOT_COUNT) % RING_SLOT_COUNT;
-  const existingSlot = slots[slotIndex] ?? null;
-  const isTargetSlotActive =
-    existingSlot !== null && existingSlot.minuteEpoch === targetMinute;
-  const key = makeCounterKey(obs);
+  dropInactiveSlots(slots, currentMinute);
 
-  if (isTargetSlotActive) {
-    const existing = existingSlot.counts[key];
-    if (existing) {
-      existing[0] += obs.cache_hit ? 1 : 0;
-      existing[1] += 1;
-      options?.onSlotMutated?.(slotIndex);
-      return slotIndex;
-    }
-  }
+  let index: RingIndex | null = null;
+  for (const obs of observations) {
+    const minuteEpoch = Math.max(
+      currentMinute - (RING_SLOT_COUNT - 1),
+      Math.floor((receivedEpochSeconds - obs.age_seconds) / 60),
+    );
+    const slotIndex = ringSlotIndex(minuteEpoch);
+    const slot = slots[slotIndex] ?? {
+      minuteEpoch,
+      counts: {},
+      contextCounts: {},
+      evictedSamples: 0,
+      evictedContextSamples: 0,
+    };
+    slots[slotIndex] = slot;
 
-  const activeModels = new Map<string, LfuEntry>();
-  const activeRoutes = new Map<string, LfuEntry>();
-  const targetSlotKeyStats = new Map<string, LfuEntry>();
-
-  for (const slot of slots) {
-    if (
-      !slot ||
-      slot.minuteEpoch < minRingMinute ||
-      slot.minuteEpoch > currentMinute
-    ) {
-      continue;
-    }
-    for (const [entryKey, pair] of Object.entries(slot.counts)) {
-      const total = pair[1];
-      if (total <= 0) {
+    const hits = obs.cache_hit ? 1 : 0;
+    for (const [countsName, group] of [
+      ["counts", obs.region],
+      ["contextCounts", obs.context_tokens_band],
+    ] as const) {
+      if (group === null) {
         continue;
       }
-      const parts = entryKey.split("|");
-      if (parts.length !== 4) {
+      const key = `${obs.model}|${group}|${obs.gap_minute}`;
+      const existing = slot[countsName][key];
+      if (existing) {
+        existing[0] += hits;
+        existing[1] += 1;
+        if (countsName === "counts") {
+          index?.addSample(obs.model, minuteEpoch);
+        }
         continue;
       }
-      const model = parts[0] as string;
-      const route = parts[2] as string;
-      recordLfuStat(activeModels, model, total, slot.minuteEpoch);
-      recordLfuStat(activeRoutes, route, total, slot.minuteEpoch);
-      if (isTargetSlotActive && entryKey in existingSlot.counts) {
-        recordLfuStat(targetSlotKeyStats, entryKey, total, slot.minuteEpoch);
-      }
+
+      index ??= new RingIndex(slots);
+      index.makeRoomForModel(obs.model, maxActiveModels);
+      index.makeRoomForItem(maxActiveKeys);
+      slot[countsName][key] = [hits, 1];
+      index.addItem(slot, countsName, key, obs.model);
     }
   }
-
-  let victimModel: string | null = null;
-  if (!activeModels.has(obs.model) && activeModels.size >= maxActiveModels) {
-    victimModel = findLfuVictim(activeModels);
-  }
-
-  if (victimModel !== null) {
-    activeRoutes.clear();
-    for (let i = 0; i < slots.length; i += 1) {
-      const slot = slots[i];
-      if (
-        !slot ||
-        slot.minuteEpoch < minRingMinute ||
-        slot.minuteEpoch > currentMinute
-      ) {
-        continue;
-      }
-      let mutated = false;
-      for (const [entryKey, pair] of Object.entries(slot.counts)) {
-        const parts = entryKey.split("|");
-        if (parts.length !== 4) {
-          continue;
-        }
-        if (parts[0] === victimModel) {
-          evictEntry(slot, entryKey);
-          targetSlotKeyStats.delete(entryKey);
-          mutated = true;
-          continue;
-        }
-        const total = pair[1];
-        if (total > 0) {
-          recordLfuStat(
-            activeRoutes,
-            parts[2] as string,
-            total,
-            slot.minuteEpoch,
-          );
-        }
-      }
-      if (mutated) {
-        options?.onSlotMutated?.(i);
-      }
-    }
-  }
-
-  let victimRoute: string | null = null;
-  if (!activeRoutes.has(obs.route) && activeRoutes.size >= maxActiveRoutes) {
-    victimRoute = findLfuVictim(activeRoutes);
-  }
-
-  if (victimRoute !== null) {
-    for (let i = 0; i < slots.length; i += 1) {
-      const slot = slots[i];
-      if (
-        !slot ||
-        slot.minuteEpoch < minRingMinute ||
-        slot.minuteEpoch > currentMinute
-      ) {
-        continue;
-      }
-      let mutated = false;
-      for (const entryKey of Object.keys(slot.counts)) {
-        const parts = entryKey.split("|");
-        if (parts.length === 4 && parts[2] === victimRoute) {
-          evictEntry(slot, entryKey);
-          targetSlotKeyStats.delete(entryKey);
-          mutated = true;
-        }
-      }
-      if (mutated) {
-        options?.onSlotMutated?.(i);
-      }
-    }
-  }
-
-  if (isTargetSlotActive) {
-    let survivingKeys = Object.keys(existingSlot.counts).length;
-    while (survivingKeys >= maxKeysPerSlot) {
-      const victimKey = findLfuVictim(targetSlotKeyStats);
-      if (victimKey === null) {
-        break;
-      }
-      evictEntry(existingSlot, victimKey);
-      targetSlotKeyStats.delete(victimKey);
-      survivingKeys -= 1;
-      options?.onSlotMutated?.(slotIndex);
-    }
-  }
-
-  let targetSlot = slots[slotIndex];
-  if (!targetSlot || targetSlot.minuteEpoch !== targetMinute) {
-    targetSlot = { minuteEpoch: targetMinute, counts: {}, evictedSamples: 0 };
-    slots[slotIndex] = targetSlot;
-  }
-  targetSlot.counts[key] = [obs.cache_hit ? 1 : 0, 1];
-  options?.onSlotMutated?.(slotIndex);
-
-  return slotIndex;
 }
 
-function trendDeltaOf(acc: BucketAccumulator): number | null {
-  return acc.earlierTotal > 0 && acc.recentTotal > 0
-    ? round4(
-        acc.recentHits / acc.recentTotal - acc.earlierHits / acc.earlierTotal,
-      )
-    : null;
+interface SeriesEntry<Group> {
+  model: string;
+  group: Group;
+  totalSamples: number;
+  buckets: Map<number, BucketAccumulator>;
+}
+
+/** Sums the items of one kind into one entry for each model and group. */
+class SeriesTable<Group extends string> {
+  private readonly entries = new Map<string, SeriesEntry<Group>>();
+
+  add(
+    model: string,
+    group: Group,
+    bucketIndex: number,
+    [hits, total]: readonly [number, number],
+  ): void {
+    const key = `${model}|${group}`;
+    let entry = this.entries.get(key);
+    if (!entry) {
+      entry = { model, group, totalSamples: 0, buckets: new Map() };
+      this.entries.set(key, entry);
+    }
+    entry.totalSamples += total;
+    let acc = entry.buckets.get(bucketIndex);
+    if (!acc) {
+      acc = { hits: 0, total: 0 };
+      entry.buckets.set(bucketIndex, acc);
+    }
+    acc.hits += hits;
+    acc.total += total;
+  }
+
+  /** The entries of the models that pass `isShown`, by model name and then by group. */
+  sorted(
+    isShown: (model: string) => boolean,
+    compareGroups: (a: Group, b: Group) => number,
+  ): Array<SeriesEntry<Group>> {
+    return Array.from(this.entries.values())
+      .filter((entry) => isShown(entry.model))
+      .sort(
+        (a, b) =>
+          a.model.localeCompare(b.model) || compareGroups(a.group, b.group),
+      );
+  }
+}
+
+function toWeatherBuckets(
+  buckets: ReadonlyMap<number, BucketAccumulator>,
+  resolutionMinutes: number,
+): WeatherBucket[] {
+  return Array.from(buckets)
+    .sort(([a], [b]) => a - b)
+    .map(([index, { hits, total }]) => {
+      const [gapMinSeconds, gapMaxSeconds] = gapBucketSeconds(
+        index,
+        resolutionMinutes,
+      );
+      return {
+        gap_min_seconds: gapMinSeconds,
+        gap_max_seconds: gapMaxSeconds,
+        hits,
+        total,
+        hit_rate: round4(hits / total),
+      };
+    });
 }
 
 export function buildWeatherSnapshot(
@@ -450,31 +644,33 @@ export function buildWeatherSnapshot(
   const minRingMinute = currentMinute - (RING_SLOT_COUNT - 1);
   const windowStartMinute = currentMinute - (query.window_minutes - 1);
   const effectiveMinMinute = Math.max(minRingMinute, windowStartMinute);
-  const recentStartMinute =
-    currentMinute - Math.floor(query.window_minutes / 2) + 1;
   const resolution = query.resolution_minutes;
   const targetBucketIndex =
     query.gap_seconds === undefined
       ? null
       : Math.floor(gapMinuteFromSeconds(query.gap_seconds) / resolution);
 
-  const pairTotals = new Map<string, number>();
-  const unfilteredTriples = new Map<
+  const modelTotals = new Map<string, number>();
+  const unfilteredPairs = new Map<
     string,
-    { model: string; region: CoarseRegion; route: string }
+    { model: string; region: CoarseRegion }
   >();
 
-  const seriesMap = new Map<
-    string,
-    {
-      model: string;
-      region: CoarseRegion;
-      route: string;
-      totalSamples: number;
-      buckets: Map<number, BucketAccumulator>;
-    }
-  >();
+  const regionTable = new SeriesTable<CoarseRegion>();
+  const contextTable = new SeriesTable<ContextTokensBand>();
   let evictedSamples = 0;
+  let evictedContextSamples = 0;
+
+  /** Bucket of an item that the filters on both kinds of series select, or null. */
+  const selectBucket = (model: string, gapMinute: number): number | null => {
+    if (query.model !== undefined && model !== query.model) {
+      return null;
+    }
+    const bucketIndex = Math.floor(gapMinute / resolution);
+    return targetBucketIndex === null || bucketIndex === targetBucketIndex
+      ? bucketIndex
+      : null;
+  };
 
   for (const slot of slots) {
     if (
@@ -485,163 +681,101 @@ export function buildWeatherSnapshot(
       continue;
     }
     evictedSamples += slot.evictedSamples;
-    const isRecentHalf = slot.minuteEpoch >= recentStartMinute;
+    evictedContextSamples += slot.evictedContextSamples;
 
     for (const [key, pair] of Object.entries(slot.counts)) {
-      const parts = key.split("|");
-      if (parts.length !== 4) {
+      if (pair[1] <= 0) {
         continue;
       }
-      const model = parts[0] as string;
-      const region = parts[1] as CoarseRegion;
-      const route = parts[2] as string;
-      const gapMinute = Number(parts[3]);
-
-      const hits = pair[0];
-      const total = pair[1];
-      if (total <= 0) {
-        continue;
-      }
-
-      const pairKey = `${model}|${route}`;
-      pairTotals.set(pairKey, (pairTotals.get(pairKey) ?? 0) + total);
-
-      const seriesKey = `${model}|${region}|${route}`;
-      if (!unfilteredTriples.has(seriesKey)) {
-        unfilteredTriples.set(seriesKey, { model, region, route });
-      }
-
-      if (query.model !== undefined && model !== query.model) {
-        continue;
+      const [model, region, gapMinute] = key.split("|") as [
+        string,
+        CoarseRegion,
+        string,
+      ];
+      modelTotals.set(model, (modelTotals.get(model) ?? 0) + pair[1]);
+      const pairKey = `${model}|${region}`;
+      if (!unfilteredPairs.has(pairKey)) {
+        unfilteredPairs.set(pairKey, { model, region });
       }
       if (query.region !== undefined && region !== query.region) {
         continue;
       }
-      if (query.route !== undefined && route !== query.route) {
+      const bucketIndex = selectBucket(model, Number(gapMinute));
+      if (bucketIndex !== null) {
+        regionTable.add(model, region, bucketIndex, pair);
+      }
+    }
+
+    for (const [key, pair] of Object.entries(slot.contextCounts)) {
+      if (pair[1] <= 0) {
         continue;
       }
-      const bucketIndex = Math.floor(gapMinute / resolution);
-      if (targetBucketIndex !== null && bucketIndex !== targetBucketIndex) {
-        continue;
-      }
-
-      let entry = seriesMap.get(seriesKey);
-      if (!entry) {
-        entry = {
-          model,
-          region,
-          route,
-          totalSamples: 0,
-          buckets: new Map(),
-        };
-        seriesMap.set(seriesKey, entry);
-      }
-      entry.totalSamples += total;
-
-      let acc = entry.buckets.get(bucketIndex);
-      if (!acc) {
-        acc = {
-          hits: 0,
-          total: 0,
-          earlierHits: 0,
-          earlierTotal: 0,
-          recentHits: 0,
-          recentTotal: 0,
-        };
-        entry.buckets.set(bucketIndex, acc);
-      }
-
-      acc.hits += hits;
-      acc.total += total;
-      if (isRecentHalf) {
-        acc.recentHits += hits;
-        acc.recentTotal += total;
-      } else {
-        acc.earlierHits += hits;
-        acc.earlierTotal += total;
+      const [model, band, gapMinute] = key.split("|") as [
+        string,
+        ContextTokensBand,
+        string,
+      ];
+      const bucketIndex = selectBucket(model, Number(gapMinute));
+      if (bucketIndex !== null) {
+        contextTable.add(model, band, bucketIndex, pair);
       }
     }
   }
 
-  const isEstablished = (model: string, route: string): boolean =>
-    (pairTotals.get(`${model}|${route}`) ?? 0) >= minSeriesSamples;
+  const isEstablished = (model: string): boolean =>
+    (modelTotals.get(model) ?? 0) >= minSeriesSamples;
 
   const availableModels = new Set<string>();
   const availableRegions = new Set<CoarseRegion>();
-  const availableRoutes = new Set<string>();
 
-  for (const triple of unfilteredTriples.values()) {
-    if (!isEstablished(triple.model, triple.route)) {
+  for (const { model, region } of unfilteredPairs.values()) {
+    if (!isEstablished(model)) {
       continue;
     }
-    availableModels.add(triple.model);
-    availableRegions.add(triple.region);
-    availableRoutes.add(triple.route);
+    availableModels.add(model);
+    availableRegions.add(region);
   }
 
-  const sortedEntries = Array.from(seriesMap.values())
-    .filter((entry) => isEstablished(entry.model, entry.route))
-    .sort((a, b) => {
-      if (a.model !== b.model) return a.model.localeCompare(b.model);
-      if (a.region !== b.region) return a.region.localeCompare(b.region);
-      return a.route.localeCompare(b.route);
-    });
+  const sortedEntries = regionTable.sorted(isEstablished, (a, b) =>
+    a.localeCompare(b),
+  );
 
   let totalSamples = 0;
 
   const series: WeatherSeries[] = sortedEntries.map((entry) => {
     totalSamples += entry.totalSamples;
-
-    const bucketIndices = Array.from(entry.buckets.keys()).sort(
-      (a, b) => a - b,
-    );
-    const buckets: WeatherBucket[] = bucketIndices.map((idx) => {
-      const acc = entry.buckets.get(idx) as BucketAccumulator;
-      const [gapMinSeconds, gapMaxSeconds] = gapBucketSeconds(idx, resolution);
-      return {
-        gap_min_seconds: gapMinSeconds,
-        gap_max_seconds: gapMaxSeconds,
-        hits: acc.hits,
-        total: acc.total,
-        earlier_hits: acc.earlierHits,
-        earlier_total: acc.earlierTotal,
-        recent_hits: acc.recentHits,
-        recent_total: acc.recentTotal,
-        hit_rate: round4(acc.hits / acc.total),
-        trend_delta: trendDeltaOf(acc),
-      };
-    });
     return {
       model: entry.model,
-      region: entry.region,
-      route: entry.route,
+      region: entry.group,
       total_samples: entry.totalSamples,
-      buckets,
+      buckets: toWeatherBuckets(entry.buckets, resolution),
     };
   });
+  const contextSeries: WeatherContextSeries[] = contextTable
+    .sorted(
+      isEstablished,
+      (a, b) =>
+        CONTEXT_TOKENS_BANDS.indexOf(a) - CONTEXT_TOKENS_BANDS.indexOf(b),
+    )
+    .map((entry) => ({
+      model: entry.model,
+      context_tokens_band: entry.group,
+      total_samples: entry.totalSamples,
+      buckets: toWeatherBuckets(entry.buckets, resolution),
+    }));
 
   let gapHitRate: number | null = null;
-  let gapTrendDelta: number | null = null;
   if (targetBucketIndex !== null && totalSamples > 0) {
     const selected: BucketAccumulator = {
       hits: 0,
       total: 0,
-      earlierHits: 0,
-      earlierTotal: 0,
-      recentHits: 0,
-      recentTotal: 0,
     };
     for (const entry of sortedEntries) {
       const acc = entry.buckets.get(targetBucketIndex) as BucketAccumulator;
       selected.hits += acc.hits;
       selected.total += acc.total;
-      selected.earlierHits += acc.earlierHits;
-      selected.earlierTotal += acc.earlierTotal;
-      selected.recentHits += acc.recentHits;
-      selected.recentTotal += acc.recentTotal;
     }
     gapHitRate = round4(selected.hits / selected.total);
-    gapTrendDelta = trendDeltaOf(selected);
   }
 
   return {
@@ -651,7 +785,6 @@ export function buildWeatherSnapshot(
     filters: {
       model: query.model ?? null,
       region: query.region ?? null,
-      route: query.route ?? null,
       gap_seconds: query.gap_seconds ?? null,
       gap_bucket_seconds:
         targetBucketIndex === null
@@ -665,13 +798,11 @@ export function buildWeatherSnapshot(
     available_regions: Array.from(availableRegions).sort((a, b) =>
       a.localeCompare(b),
     ),
-    available_routes: Array.from(availableRoutes).sort((a, b) =>
-      a.localeCompare(b),
-    ),
     total_samples: totalSamples,
     evicted_samples: evictedSamples,
+    evicted_context_samples: evictedContextSamples,
     gap_hit_rate: gapHitRate,
-    gap_trend_delta: gapTrendDelta,
     series,
+    context_series: contextSeries,
   };
 }

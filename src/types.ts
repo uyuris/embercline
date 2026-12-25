@@ -1,23 +1,22 @@
-export const READ_RATIO_BANDS = [
-  "0",
-  "1_25",
-  "25_50",
-  "50_75",
-  "75_100",
+/** Ranges of the total input tokens of the previous turn, in ascending order. */
+export const CONTEXT_TOKENS_BANDS = [
+  "0_32k",
+  "32k_128k",
+  "128k_256k",
+  "256k_plus",
 ] as const;
-export type ReadRatioBand = (typeof READ_RATIO_BANDS)[number];
+export type ContextTokensBand = (typeof CONTEXT_TOKENS_BANDS)[number];
 
 export const COARSE_REGIONS = ["APAC", "NAM", "EUR", "OTHER"] as const;
 export type CoarseRegion = (typeof COARSE_REGIONS)[number];
 
 export interface ObservationInput {
   model: string;
-  route?: string;
   gap_seconds: number;
   /** Seconds from the response to the request that reports it; omitted means 0. */
   age_seconds?: number;
   cache_hit?: boolean;
-  read_ratio_band?: ReadRatioBand;
+  context_tokens_band?: ContextTokensBand;
   /** All input tokens of the previous turn, including cache reads and cache writes. */
   previous_total_input_tokens?: number;
   /** All input tokens of this turn, including cache reads and cache writes. */
@@ -28,8 +27,8 @@ export interface ObservationInput {
 export interface NormalizedObservation {
   model: string;
   region: CoarseRegion;
-  route: string;
-  read_ratio_band: ReadRatioBand;
+  /** null if the observation tells nothing about the size of the previous turn. */
+  context_tokens_band: ContextTokensBand | null;
   gap_seconds: number;
   gap_minute: number;
   age_seconds: number;
@@ -41,7 +40,6 @@ export interface WeatherQuery {
   window_minutes: number;
   model?: string;
   region?: CoarseRegion;
-  route?: string;
   gap_seconds?: number;
 }
 
@@ -50,18 +48,19 @@ export interface WeatherBucket {
   gap_max_seconds: number;
   hits: number;
   total: number;
-  earlier_hits: number;
-  earlier_total: number;
-  recent_hits: number;
-  recent_total: number;
   hit_rate: number;
-  trend_delta: number | null;
 }
 
 export interface WeatherSeries {
   model: string;
   region: CoarseRegion;
-  route: string;
+  total_samples: number;
+  buckets: WeatherBucket[];
+}
+
+export interface WeatherContextSeries {
+  model: string;
+  context_tokens_band: ContextTokensBand;
   total_samples: number;
   buckets: WeatherBucket[];
 }
@@ -73,7 +72,6 @@ export interface WeatherSnapshot {
   filters: {
     model: string | null;
     region: CoarseRegion | null;
-    route: string | null;
     gap_seconds: number | null;
     gap_bucket_seconds: [number, number] | null;
   };
@@ -81,25 +79,25 @@ export interface WeatherSnapshot {
   caller_region: CoarseRegion;
   available_models: string[];
   available_regions: CoarseRegion[];
-  available_routes: string[];
   total_samples: number;
-  /** Observations of this window removed by the cardinality limits, regardless of filters. */
+  /** Observations of this window removed from `series` by the cardinality limits, regardless of filters. */
   evicted_samples: number;
+  /** The same for `context_series`. */
+  evicted_context_samples: number;
   /** Hit rate of the elapsed-time bucket selected by `gap_seconds`; null without `gap_seconds` or without samples. */
   gap_hit_rate: number | null;
-  /** Recent-half minus earlier-half hit rate of that bucket; null also when either half has no samples. */
-  gap_trend_delta: number | null;
   series: WeatherSeries[];
+  /** Observations with a `context_tokens_band`, over all regions whatever the `region` filter. */
+  context_series: WeatherContextSeries[];
 }
 
 export interface InterpretedObservation {
   model: string;
-  route: string;
   region: CoarseRegion;
   gap_seconds: number;
   gap_bucket_seconds: [number, number];
   cache_hit: boolean;
-  read_ratio_band: ReadRatioBand;
+  context_tokens_band: ContextTokensBand | null;
 }
 
 export interface ObservationResponse {

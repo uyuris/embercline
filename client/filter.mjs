@@ -19,7 +19,6 @@ export const MAX_FUTURE_SKEW_SECONDS = 300;
  * is recomputed on every turn, so up to 2 x 2,050 tokens a warm cache cannot serve more than half.
  */
 export const MIN_PREVIOUS_TOTAL_INPUT_TOKENS = 4101;
-export const ROUTE_AGY_CLI = "agy-cli";
 
 const AGY_CLI_SETTINGS_PATH = ".gemini/antigravity-cli/settings.json";
 
@@ -39,7 +38,6 @@ const CACHE_NEUTRAL_SETTINGS_KEYS = new Set([
 
 export const EFFORT_SUFFIX_RE = /-(minimal|low|medium|high|xhigh)$/;
 export const BASE_MODEL_RE = /^[a-z0-9][a-z0-9._-]{0,62}[a-z0-9]$/;
-export const ROUTE_RE = /^[a-z0-9][a-z0-9._-]{1,31}$/;
 export const COARSE_REGIONS = ["APAC", "NAM", "EUR", "OTHER"];
 
 const USER_SETTINGS_CHANGE_TAG = "<USER_SETTINGS_CHANGE>";
@@ -174,14 +172,13 @@ export function parseStrictIntArg(raw, flag, min, max) {
 }
 
 /**
- * Validates and normalizes CLI weather query arguments (`resolution`, `window`, `model`, `region`, `route`, `gap`).
+ * Validates and normalizes CLI weather query arguments (`resolution`, `window`, `model`, `region`, `gap`).
  * @param {Record<string, string | undefined>} params
  * @returns {{
  *   resolution_minutes?: number,
  *   window_minutes?: number,
  *   model?: string,
  *   region?: "APAC" | "NAM" | "EUR" | "OTHER" | "self",
- *   route?: string,
  *   gap_seconds?: number,
  * }}
  */
@@ -191,7 +188,6 @@ export function validateWeatherQueryParams(params) {
    *   window_minutes?: number,
    *   model?: string,
    *   region?: "APAC" | "NAM" | "EUR" | "OTHER" | "self",
-   *   route?: string,
    *   gap_seconds?: number,
    * }} */
   const query = {};
@@ -225,14 +221,6 @@ export function validateWeatherQueryParams(params) {
       params.region
     );
   }
-  if (params.route !== undefined) {
-    if (!ROUTE_RE.test(params.route)) {
-      throw new Error(
-        `Invalid --route (must match /^[a-z0-9][a-z0-9._-]{1,31}$/): ${params.route}`,
-      );
-    }
-    query.route = params.route;
-  }
   if (params.gap !== undefined) {
     query.gap_seconds = parseStrictIntArg(
       params.gap,
@@ -245,28 +233,35 @@ export function validateWeatherQueryParams(params) {
 }
 
 /**
- * Classifies cache reads relative to the previous turn's total input into the Embercline
- * read_ratio_band using exact integer arithmetic.
- * 50% boundary (2 * cacheReadTokens <= previousTotalTokens) maps to "25_50" (cache_hit: false).
- * Reads beyond the previous total map to "75_100".
- * @param {number} cacheReadTokens
- * @param {number} previousTotalTokens
- * @returns {"0" | "1_25" | "25_50" | "50_75" | "75_100"}
+ * Classifies the total input tokens of a turn into the Embercline context_tokens_band.
+ * Each lower bound belongs to its band.
+ * @param {number} totalTokens
+ * @returns {"0_32k" | "32k_128k" | "128k_256k" | "256k_plus"}
  */
-export function classifyReadRatioBand(cacheReadTokens, previousTotalTokens) {
-  if (cacheReadTokens <= 0) {
-    return "0";
+export function classifyContextTokensBand(totalTokens) {
+  if (totalTokens < 32_000) {
+    return "0_32k";
   }
-  if (4 * cacheReadTokens < previousTotalTokens) {
-    return "1_25";
+  if (totalTokens < 128_000) {
+    return "32k_128k";
   }
-  if (2 * cacheReadTokens <= previousTotalTokens) {
-    return "25_50";
+  if (totalTokens < 256_000) {
+    return "128k_256k";
   }
-  if (4 * cacheReadTokens < 3 * previousTotalTokens) {
-    return "50_75";
-  }
-  return "75_100";
+  return "256k_plus";
+}
+
+/**
+ * Judges a response against the total input of the previous one: a hit reads more than half of
+ * it from the cache.
+ * @param {{ total_tokens: number }} prev
+ * @param {{ cache_read_tokens: number }} curr
+ */
+export function measurePair(prev, curr) {
+  return {
+    cache_hit: 2 * curr.cache_read_tokens > prev.total_tokens,
+    context_tokens_band: classifyContextTokensBand(prev.total_tokens),
+  };
 }
 
 /**
@@ -623,6 +618,13 @@ function parseTranscriptRow(line) {
  *   last_model: string,
  *   last_total_tokens: number,
  * }} CursorPosition
+ *
+ * @typedef {{
+ *   installed_epoch: number,
+ *   last_step_index: number,
+ *   last_epoch: number,
+ * }} EarlierInstall the responses of a conversation up to this position were processed while the
+ * state had this `installed_epoch`
  */
 
 /**
@@ -868,9 +870,10 @@ export function findPairExclusion(prev, curr, settingsChanged) {
  * cursor, the start of the file.
  * Excludes a pair as `input_too_short` when the previous total input is below
  * MIN_PREVIOUS_TOTAL_INPUT_TOKENS, whether it was a hit or a miss.
- * Excludes every unprocessed pair when the settings hash differs from the cursor's.
+ * Excludes every other unprocessed pair when the settings hash differs from the cursor's.
  * Excludes responses from before `installedEpoch` as `before_install`; the first one after it is
- * still paired with the response right before it.
+ * still paired with the response right before it. A response that `earlierInstalls` covers is
+ * compared with the `installed_epoch` of the first entry that covers it instead.
  * Never includes prompt text, file paths, conversation IDs, user IDs, or settings hashes in observations.
  *
  * @param {Pick<ReturnType<typeof scanTranscript>, "responses" | "settingsChangeSteps" | "truncated" | "regenerated">} scan
@@ -886,6 +889,7 @@ export function findPairExclusion(prev, curr, settingsChanged) {
  *   currentSettingsHash: string,
  *   nowEpoch: number,
  *   installedEpoch?: number,
+ *   earlierInstalls?: EarlierInstall[],
  * }} options
  * @returns {{
  *   evaluations: Array<{
@@ -895,21 +899,19 @@ export function findPairExclusion(prev, curr, settingsChanged) {
  *     payload: {
  *       observation: {
  *         model: string,
- *         route: "agy-cli",
  *         gap_seconds: number,
  *         age_seconds: number,
  *         cache_hit: boolean,
- *         read_ratio_band: "0" | "1_25" | "25_50" | "50_75" | "75_100",
+ *         context_tokens_band: "0_32k" | "32k_128k" | "128k_256k" | "256k_plus",
  *       },
  *     } | null,
  *   }>,
  *   observations: Array<{
  *     model: string,
- *     route: "agy-cli",
  *     gap_seconds: number,
  *     age_seconds: number,
  *     cache_hit: boolean,
- *     read_ratio_band: "0" | "1_25" | "25_50" | "50_75" | "75_100",
+ *     context_tokens_band: "0_32k" | "32k_128k" | "128k_256k" | "256k_plus",
  *   }>,
  *   plan: Array<{
  *     step_index: number,
@@ -923,11 +925,10 @@ export function findPairExclusion(prev, curr, settingsChanged) {
  *     },
  *     observation: {
  *       model: string,
- *       route: "agy-cli",
  *       gap_seconds: number,
  *       age_seconds: number,
  *       cache_hit: boolean,
- *       read_ratio_band: "0" | "1_25" | "25_50" | "50_75" | "75_100",
+ *       context_tokens_band: "0_32k" | "32k_128k" | "128k_256k" | "256k_plus",
  *     } | null,
  *   }>,
  *   nextCursor: {
@@ -941,7 +942,13 @@ export function findPairExclusion(prev, curr, settingsChanged) {
  * }}
  */
 export function evaluateTranscriptPairs(scan, options) {
-  const { cursor, currentSettingsHash, nowEpoch, installedEpoch = 0 } = options;
+  const {
+    cursor,
+    currentSettingsHash,
+    nowEpoch,
+    installedEpoch = 0,
+    earlierInstalls = [],
+  } = options;
   if (typeof nowEpoch !== "number" || !Number.isInteger(nowEpoch)) {
     throw new Error(
       `nowEpoch must be a finite integer Unix epoch in seconds (got ${String(nowEpoch)})`,
@@ -993,14 +1000,20 @@ export function evaluateTranscriptPairs(scan, options) {
     let accepted = false;
     let reason = null;
     let observation = null;
+    const beforeInstall =
+      curr.epoch <
+      (earlierInstalls.find(
+        (e) =>
+          curr.step_index <= e.last_step_index && curr.epoch <= e.last_epoch,
+      )?.installed_epoch ?? installedEpoch);
 
-    if (settingsHashChanged) {
+    if (settingsHashChanged && !beforeInstall) {
       reason = "settings_hash_changed";
     } else if (prev === null && !scan.truncated && !curr.follows_skipped_row) {
       reason = "first_turn";
     } else if (nowEpoch - curr.epoch > MAX_GAP_SECONDS) {
       reason = "stale_observation";
-    } else if (curr.epoch < installedEpoch) {
+    } else if (beforeInstall) {
       reason = "before_install";
     } else if (curr.epoch - nowEpoch > MAX_FUTURE_SKEW_SECONDS) {
       reason = "future_observation";
@@ -1023,14 +1036,9 @@ export function evaluateTranscriptPairs(scan, options) {
         accepted = true;
         observation = {
           model: baseModel,
-          route: ROUTE_AGY_CLI,
           gap_seconds: curr.epoch - prev.epoch,
           age_seconds: observationAgeSeconds(curr.epoch, nowEpoch),
-          cache_hit: 2 * curr.cache_read_tokens > prev.total_tokens,
-          read_ratio_band: classifyReadRatioBand(
-            curr.cache_read_tokens,
-            prev.total_tokens,
-          ),
+          ...measurePair(prev, curr),
         };
         observations.push(observation);
       }

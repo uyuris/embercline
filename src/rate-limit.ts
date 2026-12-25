@@ -5,6 +5,12 @@ export const POST_OBSERVATIONS_LIMIT = 40;
 export const GET_WEATHER_LIMIT = 120;
 export const MAX_RATE_LIMIT_ENTRIES = 4096;
 
+/** Accepted sends of one source within any 60 minutes. */
+export const SOURCE_SEND_LIMIT = 300;
+export const SOURCE_WINDOW_MS = 3_600_000;
+/** Two periods are kept at a time, so at most 8,192 entries exist. */
+export const MAX_SOURCES_PER_PERIOD = 4096;
+
 interface RateLimitBucket {
   windowStartMs: number;
   count: number;
@@ -21,10 +27,21 @@ export interface ClientRateLimiterOptions {
   salt?: string;
 }
 
-function generateIsolateSalt(): string {
+function generateSalt(): string {
   const bytes = new Uint8Array(16);
   crypto.getRandomValues(bytes);
   return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** The first 128 bits of the SHA-256 of `text`, in hex. */
+async function sha256Hex(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(text),
+  );
+  return Array.from(new Uint8Array(digest, 0, 16), (b) =>
+    b.toString(16).padStart(2, "0"),
+  ).join("");
 }
 
 function validatePositiveInt(value: number, name: string): number {
@@ -62,22 +79,13 @@ export class ClientRateLimiter {
 
   private getSalt(): string {
     if (this.salt === null) {
-      this.salt = generateIsolateSalt();
+      this.salt = generateSalt();
     }
     return this.salt;
   }
 
   private async hashKey(scope: string, rawClientKey: string): Promise<string> {
-    const salt = this.getSalt();
-    const encoded = new TextEncoder().encode(
-      `${salt}:${scope}:${rawClientKey}`,
-    );
-    const digest = await crypto.subtle.digest("SHA-256", encoded);
-    const bytes = new Uint8Array(digest);
-    let hex = "";
-    for (let i = 0; i < 16; i += 1) {
-      hex += (bytes[i] as number).toString(16).padStart(2, "0");
-    }
+    const hex = await sha256Hex(`${this.getSalt()}:${scope}:${rawClientKey}`);
     return `${scope}:${hex}`;
   }
 
@@ -126,6 +134,98 @@ export class ClientRateLimiter {
     this.pruneIfNeeded(nowMs);
     this.entries.set(hashedKey, { windowStartMs: nowMs, count: 1 });
     return { allowed: true, retryAfterSeconds: 0 };
+  }
+}
+
+interface SaltPeriod {
+  index: number;
+  salt: string;
+  /** Times of the accepted sends by salted hash, least recently accepted source first. */
+  acceptedAt: Map<string, number[]>;
+}
+
+/** Salted hashes of one source: one for each period that the last 60 minutes can touch. */
+export interface HashedSource {
+  current: { period: SaltPeriod; hash: string };
+  previous: { period: SaltPeriod; hash: string } | null;
+}
+
+export interface SourceSendLimiterOptions {
+  maxSourcesPerPeriod?: number;
+}
+
+/**
+ * Counts the accepted sends of each source in memory. The salt changes every 60 minutes.
+ * The previous period is kept with its salt until no send of it is within 60 minutes, and
+ * a send is counted in the period in which it was accepted.
+ */
+export class SourceSendLimiter {
+  private readonly maxSourcesPerPeriod: number;
+  private readonly periods = new Map<number, SaltPeriod>();
+
+  constructor(options?: SourceSendLimiterOptions) {
+    this.maxSourcesPerPeriod = validatePositiveInt(
+      options?.maxSourcesPerPeriod ?? MAX_SOURCES_PER_PERIOD,
+      "maxSourcesPerPeriod",
+    );
+  }
+
+  dropExpiredPeriods(nowMs: number): void {
+    const oldestIndex = Math.floor(nowMs / SOURCE_WINDOW_MS) - 1;
+    for (const index of this.periods.keys()) {
+      if (index < oldestIndex) {
+        this.periods.delete(index);
+      }
+    }
+  }
+
+  async hashSource(source: string, nowMs: number): Promise<HashedSource> {
+    this.dropExpiredPeriods(nowMs);
+    const index = Math.floor(nowMs / SOURCE_WINDOW_MS);
+    let current = this.periods.get(index);
+    if (!current) {
+      current = { index, salt: generateSalt(), acceptedAt: new Map() };
+      this.periods.set(index, current);
+    }
+    const previous = this.periods.get(index - 1);
+    const [currentHash, previousHash] = await Promise.all([
+      sha256Hex(`${current.salt}:${source}`),
+      previous ? sha256Hex(`${previous.salt}:${source}`) : "",
+    ]);
+    return {
+      current: { period: current, hash: currentHash },
+      previous: previous ? { period: previous, hash: previousHash } : null,
+    };
+  }
+
+  /** False when the salt changed while the source was being hashed. */
+  isCurrent(source: HashedSource, nowMs: number): boolean {
+    return source.current.period.index === Math.floor(nowMs / SOURCE_WINDOW_MS);
+  }
+
+  /** Seconds until the source may send again, or 0 if it may send now. */
+  retryAfterSeconds(source: HashedSource, nowMs: number): number {
+    const recent = [source.previous, source.current]
+      .flatMap((entry) => entry?.period.acceptedAt.get(entry.hash) ?? [])
+      .filter((acceptedMs) => acceptedMs > nowMs - SOURCE_WINDOW_MS);
+    if (recent.length < SOURCE_SEND_LIMIT) {
+      return 0;
+    }
+    const oldestMs = recent[0] as number;
+    return Math.max(1, Math.ceil((oldestMs + SOURCE_WINDOW_MS - nowMs) / 1000));
+  }
+
+  /** A full period forgets its least recently accepted source to admit a new one. */
+  recordAccepted(source: HashedSource, nowMs: number): void {
+    const { period, hash } = source.current;
+    const times = period.acceptedAt.get(hash) ?? [];
+    period.acceptedAt.delete(hash);
+    if (period.acceptedAt.size >= this.maxSourcesPerPeriod) {
+      const [oldestHash] = period.acceptedAt.keys();
+      period.acceptedAt.delete(oldestHash as string);
+    }
+    times.push(nowMs);
+    period.acceptedAt.set(hash, times);
   }
 }
 

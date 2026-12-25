@@ -18,6 +18,9 @@
   --space-4: 1rem;
   --space-5: 1.25rem;
 
+  /* Holds the longest row name, 128k–256k, at --text-2xs in the monospace font */
+  --row-label-width: 64px;
+
   /* Pure achromatic neutral light surface tokens */
   --bg-canvas: #ffffff;
   --bg-subtle: #f7f7f7;
@@ -317,7 +320,6 @@ body {
   max-width: 100%;
 }
 
-.meta-samples,
 .meta-caller,
 .meta-time {
   white-space: nowrap;
@@ -392,15 +394,6 @@ body {
   min-width: 0;
 }
 
-.model-head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: var(--space-2);
-  flex-wrap: wrap;
-  min-width: 0;
-}
-
 .model-name {
   margin: 0;
   font-family: var(--font-mono);
@@ -410,12 +403,26 @@ body {
   overflow-wrap: anywhere;
 }
 
-.model-samples {
-  font-family: var(--font-mono);
+/* Region and context-size heatmaps, stacked on one shared time scale */
+.heatmap-pair {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.heatmap-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.axis-heading {
+  margin: 0;
   font-size: var(--text-xs);
-  color: var(--text-muted);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+  font-weight: 600;
+  color: var(--text-secondary);
 }
 
 /* High-density sharp-cell heatmap matrix */
@@ -426,17 +433,17 @@ body {
   min-width: 0;
 }
 
-.region-row,
+.heat-row,
 .axis-row,
 .axis-caption-row {
   display: grid;
-  grid-template-columns: 60px minmax(0, 1fr);
+  grid-template-columns: var(--row-label-width) minmax(0, 1fr);
   align-items: center;
   gap: var(--space-2);
   min-width: 0;
 }
 
-.region-label {
+.row-label {
   font-family: var(--font-mono);
   font-size: var(--text-2xs);
   color: var(--text-secondary);
@@ -636,7 +643,7 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-.pop-region {
+.pop-row-name {
   font-family: var(--font-mono);
   font-size: var(--text-2xs);
   color: var(--text-secondary);
@@ -688,10 +695,9 @@ a:focus-visible {
     font-size: var(--text-xs);
   }
 
-  .region-row,
+  .heat-row,
   .axis-row,
   .axis-caption-row {
-    grid-template-columns: 48px minmax(0, 1fr);
     gap: 0.35rem;
   }
 
