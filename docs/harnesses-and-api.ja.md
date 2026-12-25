@@ -2,13 +2,14 @@
 
 [English](harnesses-and-api.md) | [README](../README.ja.md)
 
-スクリプトから集計を JSON で取得する方法と、CLI から `agy` のログを読めない環境から観測を送信する方法です。
+スクリプトから集計を JSON で取得する方法と、`agy` を別の環境で実行しているときに観測を送信する方法です。
 
 | 環境 | 送信 | 取得 |
 |---|---|---|
 | `agy` を実行する環境に CLI を導入している | 実装は不要です。`Stop` フックか既定実行が送信します | [既定実行](#既定実行) |
+| `agy` のログが別のディレクトリ（読み取り専用のマウントなど）にある | 既定実行に [`AGY_HOME_DIR`](#別のディレクトリにあるログ) を指定します | [既定実行](#既定実行) |
 | 取得だけをする | なし | [`--read-only` または `GET /api/v1/weather`](#送信なしの取得) |
-| CLI から `agy` のログを読めない | [`POST /api/v1/observations`](#http-api-での送信) または [`--record`](#--record-での送信) | [`--read-only` または `GET /api/v1/weather`](#送信なしの取得) |
+| Node.js が無い、または `agy` のログを読めない | [`POST /api/v1/observations`](#http-api-での送信) | [`GET /api/v1/weather`](#送信なしの取得) |
 
 ## 集計の取得
 
@@ -23,6 +24,21 @@ embercline --resolution 5 --window 60 --region self
 直近 60 分以内に更新された `agy` トランスクリプト（または `--transcript <path>` 指定ファイル）を読み、未送信の有効観測があれば最大 64 件単位のバッチで `POST /api/v1/observations`（`{ "observations": [...] }`）へ送信します。最終チャンクのみ `query` を添えて最新 `WeatherSnapshot` JSON を標準出力へ返し、未送信が 0 件のときは `GET /api/v1/weather` で同一形式の JSON を返します。`state.json` のカーソルは HTTP `2xx` で受理されたチャンク末尾までのみ進むため、送信失敗分は次回実行時に再送対象として残ります。`Stop` フックと同じ `state.json` を参照し、標準入力は読みません。
 
 `Stop` フックの登録の有無にかかわらず使えます。一方が送信した応答を、他方が再び送信することはありません。
+
+### 別のディレクトリにあるログ
+
+コンテナなど、別の環境で実行した `agy` のログを読むときは、その `.gemini` ディレクトリがあるディレクトリの絶対パスを `AGY_HOME_DIR` に指定します。
+
+```sh
+AGY_HOME_DIR="/mnt/agy-home" \
+  EMBERCLINE_STATE_FILE="$HOME/.local/state/embercline/container.json" \
+  embercline --resolution 5 --window 60 --region self
+```
+
+- `AGY_HOME_DIR` の下では、`.gemini/antigravity-cli/brain/` の会話ログと、[送信しない応答](cli.ja.md#送信しない応答)の条件 5 にある 4 つの設定ファイルを読み取ります。書き込みは行わないため、読み取り専用でマウントしたディレクトリを指定できます。
+- 設定ファイルが無く、ログだけがあるときは、条件 5 は評価されません。ほかの条件は評価されます。
+- 送信済みの位置は、`EMBERCLINE_STATE_FILE` で指定したファイル（既定は `~/.local/state/embercline/state.json`）に、会話 ID ごとに保存されます。環境ごとに分けるときは、それぞれ別のファイルを指定します。
+- 同じログを 2 つの異なる状態ファイルで読むと、同じ応答が 2 件として集計されます。`agy` を実行する環境に登録した `Stop` フックが送信している場合も同じです。
 
 ### 送信なしの取得
 
@@ -131,11 +147,11 @@ embercline --read-only --model gemini-4-neon --region self --resolution 5 --gap 
 
 ## 観測の送信
 
-この節の方法は、`agy` を実行する環境から分離したコンテナなど、CLI から `agy` のログファイルを読めない環境で使います。`state.json` に保存した読み取り位置は使いません。同じ応答のログを `Stop` フックや既定実行も読む環境では、1 回の応答が 2 件として集計されます。この環境に CLI を導入するときは、`--no-hook` を付けます。
+HTTP API は、Node.js が無い環境や、`agy` のログファイルを読めない環境で使います。`state.json` に保存した読み取り位置は使いません。同じ応答のログを `Stop` フックや既定実行も読む環境では、1 回の応答が 2 件として集計されます。
 
 アカウント登録と API キーは不要です。記録した観測は、最初の 1 件から `GET /api/v1/weather` と Web 画面に反映されます。
 
-`"dry_run": true`（CLI では `--test-send`）を付けると、サーバーは観測を記録せずに解釈結果を返します。以下の例はこの形式です。
+`"dry_run": true` を付けると、サーバーは観測を記録せずに解釈結果を返します。以下の例はこの形式です。
 
 ### 観測の項目
 
@@ -157,6 +173,8 @@ embercline --read-only --model gemini-4-neon --region self --resolution 5 --gap 
 `cache_hit` を指定して `context_tokens_band` を省略した観測は、`series` だけに集計されます。トークン数を指定すると、サーバーが `previous_total_input_tokens` から区分を判定し、`series` と `context_series` の両方に集計します。このとき `context_tokens_band` も指定する場合は、同じ区分でなければ HTTP `400` を返します。サーバーはトークン数の値を保存しません。
 
 どちらの総入力も、キャッシュの読取分と書込分を含みます。`agy` のトランスクリプトでは、応答の `input_tokens + cache_read_tokens` が総入力です。
+
+トークン数の各項目には、応答 1 回ごとの値を指定します。`agy --output-format json` が出力する `usage` は会話全体の累計なので、そのままでは指定できません。
 
 `previous_total_input_tokens` は `4101` 以上を指定します。`agy`（Gemini 4）では、キャッシュが有効なときも、入力の末尾の約 2,048 トークンが毎回再計算されます。直前の総入力が 4,100 トークン以下だと、キャッシュから読んだ量が過半に届かず、キャッシュが残っていたかどうかを判定できないためです。
 
@@ -249,45 +267,14 @@ curl -fsS -X POST "https://embercline.uyuris.dev/api/v1/observations" \
 - 不正な JSON、65 件以上の観測、不正な `query` など、観測の検証より前に拒否したときは、`errors` は空の配列です。理由は `message` に入ります。
 - 送信された値と、受け付けていないキーの名前は、応答に含まれません。
 
-### `--record` での送信
-
-`--record` は、同じ会話の前回の応答と比べて、1 コマンドで観測を 1 件送信します。CLI が会話ごとに前回の応答を保存し、経過時間と直前の総入力を計算します。計算と除外を自分で行うときは、[HTTP API](#http-api-での送信) を使います。
-
-`Stop` フックの登録中は、同じ応答をフックが送信するため、送信と保存の前にエラーで終了します。`--record --test-send` は登録中も使えます。
-
-API のリクエストの直前に時刻を保存し、応答が終わるたびに 1 回実行します。1 ターンの中で API を複数回呼び出すときは、応答ごとに開始時刻を保存して実行します。
-
-```sh
-STARTED_AT=$(date +%s)
-# ここで API のリクエストを送信し、応答の終了を待つ
-embercline --record --conversation "$CONVERSATION_ID" \
-  --started-at "$STARTED_AT" --model "$MODEL" --total-input-tokens "$TOTAL_INPUT_TOKENS" --cache-read-tokens "$CACHE_READ_TOKENS" --detach
-```
-
-次の例は、記録せずに判定だけを確認します。この会話で最初の応答なので、`first_turn` と表示されます。
-
-```sh
-embercline --record --conversation example --started-at "$(date +%s)" \
-  --model gemini-4-neon --total-input-tokens 6500 --cache-read-tokens 4800 --test-send
-```
-
-- 送信する項目は、`model`・`gap_seconds`・`age_seconds`・`cache_hit`・`context_tokens_band` です。トークン数の値は送信しません。
-- 並行する会話ごとに異なる名前を渡してください。名前もその SHA-256 も、サーバーへ送信しません。
-- `--started-at` は必須です。リクエストの開始時刻を、整数の Unix 秒で指定します。未来の時刻と、3600 秒を超える過去の時刻はエラーになり、送信も保存もしません。
-- 計測できない応答は送信しません。`--detach` を付けないときは `{"skipped": true, "reason": "<理由>"}` を出力し、終了コード 0 で終わります。理由は `first_turn`（今回の開始の前 60 分以内に始まった前回のリクエストが無い、または前回の送信に失敗した）・`model_mismatch`（effort の変更を含む）・`input_tokens_decreased`・`input_too_short`（直前の総入力が 4,100 トークン以下）・`gap_out_of_range`（前回のリクエストの開始が今回より後）です。
-- `--total-input-tokens` と `--cache-read-tokens` には、[観測の項目](#観測の項目)の `total_input_tokens` と `cache_read_tokens` と同じ値を指定します。
-- `--test-send` を付けると、記録せずに連続した応答の判定を確認できます。`--test-send` なしで保存した同じ会話の記録は変わりません。
-
-`--detach` は応答を出力しないため、`--test-send` と同時に指定するとエラーになります。`--detach` で送った結果は、`--status` の `last_record` で確認できます。
-
 ### 独自フック
 
-次の除外のうち、設定変更以外は `--record` が判定します。ほかの方法で送信する場合と、フックで設定変更を検知できる場合は、自分で除外してください。
+独自のフックやハーネスから HTTP API で送信するときは、次のとおりに実装してください。
 
 - **自己起因ミスの除外**: 会話の初回応答、モデル・effort 変更直後、設定変更直後、および総入力トークン数（`total_input_tokens`）が直前の応答（`previous_total_input_tokens`）より減少したターンは送信対象から除外してください。
 - **短い対話の除外**: 直前の総入力が 4,100 トークン以下のターンは送信対象から除外してください。`cache_hit` の形式ではサーバーがトークン数を確認できないため、この形式で送るときも同じです。
 - **範囲外の観測を送信前に除外**: `gap_seconds` が `0..3600` の範囲外の観測（1 時間を超えて席を空けた後の最初の応答など）と、送信する時点で発生から 3600 秒を超えた観測（`age_seconds`）は、送信対象から除外してください。除外した分も読み取り位置を進めると、未送信の先頭に残りません。
-- **ターン単位のバッチ送信またはデタッチ起動**: 1 ターン分の複数ステップを `{ "observations": [...] }` へまとめて送るか、`--detach` で独立セッションへ切り離して起動すると、フック終了時の通信中断を避けられます。未送信の観測は、1 リクエストあたり 64 件以内かつ 16 KiB 以内に分けて送信してください。
+- **ターン単位のバッチ送信と、切り離したプロセスでの送信**: 1 ターン分の複数ステップを `{ "observations": [...] }` にまとめて送信してください。フックから送信するときは、送信のプロセスを切り離して起動すると、フックが終了しても通信が中断されません。未送信の観測は、1 リクエストあたり 64 件以内かつ 16 KiB 以内に分けて送信してください。
 - **HTTP `2xx` 受理後のカーソル更新**: HTTP `2xx` を受け取るたびに、そのリクエストに含めた分だけローカルの読み取り位置を進めてください。
 - **同じ内容で再送するのは一時的な失敗だけ**: HTTP `429`・`5xx`・通信エラーのときは、同じリクエストを再送できます。HTTP `400` は同じ内容で再送しても受理されないため、`errors[].index` が示す観測を除くか、送信を止めてください。
 - **`User-Agent` の明示**: クライアントを識別できる `User-Agent`（例: `my-harness/1.0`）を付けて送信してください。Cloudflare でホストしたサーバーでは、Python の `urllib` など一部の HTTP ライブラリの既定値が、Browser Integrity Check により HTTP `403` で拒否されることがあります。同梱 CLI は、固定の値 `embercline-client` を送信します。

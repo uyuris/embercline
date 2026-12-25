@@ -35,8 +35,6 @@ Responses that cannot be used to measure the cache, such as the first response o
 3. `~/.config/embercline/config.json` (`EMBERCLINE_CONFIG_FILE`, mode `0600`) — server URL configuration
 4. `~/.gemini/config/hooks.json` (`AGY_HOOKS_FILE`) — registers `hooks.embercline`, a `Stop` hook that runs the CLI in the background at the end of each `agy` turn. Other hooks are kept. With `--no-hook`, it is not registered. See [Registered hook command](docs/cli.md#registered-hook-command).
 5. `~/.local/state/embercline/state.json` (`EMBERCLINE_STATE_FILE`, mode `0600`) — stores the installation time, per-conversation cursors, the local settings hash, and the result of the last send. Responses from before the installation time are not sent. Registering the `Stop` hook when it is not registered moves the installation time to that moment.
-6. `~/.local/state/embercline/record-status.json` (same directory as `state.json`, mode `0600`) — the result of the last `--record` send, written when you use `--record`. It does not contain the model name, elapsed time, token counts, or hit result.
-7. `~/.local/state/embercline/record-conversations.json` (same directory as `state.json`, mode `0600`) — the previous response of each conversation, written when you use `--record`. It contains the SHA-256 of the conversation name, the time its request started, the model name, and the total input token count. Entries older than 60 minutes are removed on the next write.
 
 To use other locations, set the environment variables shown in parentheses to absolute paths. If a value does not start with `/`, the installer stops without changing any files.
 
@@ -49,7 +47,7 @@ In the examples in this document, `embercline` is `~/.local/bin/embercline`. If 
 **Clone a release tag and inspect the code first:**
 
 ```sh
-git clone --branch v0.2.0 --depth 1 https://github.com/uyuris/embercline.git
+git clone --branch v0.3.0 --depth 1 https://github.com/uyuris/embercline.git
 cd embercline
 sh client/install.sh --url "https://embercline.uyuris.dev"
 ```
@@ -62,25 +60,15 @@ sh client/install.sh --url "https://embercline.uyuris.dev"
 curl -fsSL "https://embercline.uyuris.dev/install.sh" | sh -s -- --url "https://embercline.uyuris.dev"
 ```
 
-**View the data before enabling automatic sending:**
-
-1. Install without registering the `Stop` hook:
+**View the data without installing:**
 
 ```sh
-curl -fsSL "https://embercline.uyuris.dev/install.sh" | sh -s -- --url "https://embercline.uyuris.dev" --no-hook
+curl -fsSL "https://embercline.uyuris.dev/install.sh" | sh -s -- --url "https://embercline.uyuris.dev" --dry-run
 ```
 
-2. Run a few turns in `agy`, then print the request bodies that would be sent. This makes no network requests and does not write files. The output is described in [Preview of the data to be sent](docs/cli.md#preview-of-the-data-to-be-sent).
+This prints the request bodies built from the last 60 minutes of local `agy` records. It installs no files and sends no observations. The scripts are placed in a temporary directory, which is deleted when the command ends. If there are no observations to send, `batches` is `[]`. The output is described in [Preview of the data to be sent](docs/cli.md#preview-of-the-data-to-be-sent).
 
-```sh
-embercline --dry-run
-```
-
-3. Register the `Stop` hook:
-
-```sh
-sh ~/.local/share/embercline/install.sh --url "https://embercline.uyuris.dev"
-```
+After installation, only responses from after the `Stop` hook is registered are sent automatically.
 
 When installation finishes, the installer prints the destination URL, the fields that are sent and not sent, and the commands for uninstalling and checking delivery.
 
@@ -115,7 +103,7 @@ Or remove manually: delete `~/.local/share/embercline`, `~/.local/bin/embercline
 ## Documentation
 
 - [CLI details](docs/cli.md) — the registered hook, responses that are not sent, status and preview output, and updating
-- [Harnesses and HTTP API](docs/harnesses-and-api.md) — fetching the statistics as JSON from scripts, and sending observations from environments where the CLI cannot read the `agy` logs
+- [Harnesses and HTTP API](docs/harnesses-and-api.md) — fetching the statistics as JSON from scripts, and sending observations from environments where the CLI is not installed next to `agy`
 - [Self-hosting and local development](docs/self-hosting.md)
 
 ## Issues and Pull Requests

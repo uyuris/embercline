@@ -257,7 +257,7 @@ export function classifyContextTokensBand(totalTokens) {
  * @param {{ total_tokens: number }} prev
  * @param {{ cache_read_tokens: number }} curr
  */
-export function measurePair(prev, curr) {
+function measurePair(prev, curr) {
   return {
     cache_hit: 2 * curr.cache_read_tokens > prev.total_tokens,
     context_tokens_band: classifyContextTokensBand(prev.total_tokens),
@@ -839,7 +839,7 @@ export function observationAgeSeconds(responseEpoch, nowEpoch) {
  * @param {boolean} settingsChanged whether the user changed settings between the two turns
  * @returns {string | null} why the pair cannot be measured, or null if it can
  */
-export function findPairExclusion(prev, curr, settingsChanged) {
+function findPairExclusion(prev, curr, settingsChanged) {
   if (prev.model !== curr.model) {
     return "model_mismatch";
   }

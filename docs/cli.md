@@ -48,7 +48,7 @@ embercline --status
 
 ```json
 {
-  "client_version": "0.2.0",
+  "client_version": "0.3.0",
   "endpoint_url": "https://embercline.uyuris.dev",
   "stop_hook_registered": true,
   "last_send": {
@@ -60,9 +60,8 @@ embercline --status
       { "model": "gemini-4-neon", "gap_bucket_seconds": [0, 60], "hits": 2, "total": 2 },
       { "model": "gemini-4-neon", "gap_bucket_seconds": [1500, 1560], "hits": 1, "total": 1 }
     ],
-    "server_version": "0.2.0"
+    "server_version": "0.3.0"
   },
-  "last_record": null,
   "recent": {
     "window_minutes": 60,
     "conversations": 1,
@@ -76,7 +75,6 @@ embercline --status
 
 - `client_version` — The version of the installed CLI, the same value that `--version` prints.
 - `last_send` — The last send attempt (`null` if none). `result` is `ok`, `http_error`, or `network_error`; `ok_epoch` is the time of the last successful send and is kept after a later failure; `sent` lists the observations accepted in that run by model and 1-minute elapsed-time bucket: `gap_bucket_seconds` is the `[start, end]` of the bucket in seconds, `hits` is the number of cache hits, and `total` is the number of observations. The buckets are the same as in the Web view and the API at a resolution of 1 minute. `sent` is `[]` when nothing was accepted. `server_version` is the version of the CLI that the server distributes, taken from the last response that included it (`null` if none); a later failure does not clear it.
-- `last_record` — The last `--record` send, including `--detach` (`null` if none), with 5 fields: `result`, `http_status`, `attempted_epoch`, and `ok_epoch` as in `last_send`, and `sent_count`, which is `1` when the observation was accepted and `0` otherwise. `result` is `skipped` when `--record` did not send the turn. `--test-send` is not included.
 - `recent` — Counts over transcripts updated within the last 60 minutes. `sent_steps` is the number of steps up to the saved cursor that were not excluded, `pending_observations` is the number not yet sent, and `excluded_steps` counts excluded steps by reason. The first response of a conversation has no previous request to measure from, so it is counted as `first_turn` and not sent.
 
 `--version` prints only the version of the installed CLI, without network or state access.
@@ -146,4 +144,4 @@ curl -fsSL "https://embercline.uyuris.dev/install.sh" | sh -s -- --url "https://
 
 If you installed from a clone, run `sh client/install.sh --url "https://embercline.uyuris.dev"` in the updated clone instead. A valid `state.json` is kept as is, so observations that were already sent are not sent again. A `state.json` whose contents are invalid or in a different format is recreated with the current time as the installation time, and the installer prints a line saying so.
 
-When the installed CLI and the server have different versions, running the CLI without a mode flag, with `--read-only`, or with `--record` prints one line to `stderr` with both versions and the update command. `--status` prints the same line, without network access, when the `server_version` saved by the last send differs from the installed version. The command uses the server URL saved in `config.json`, and includes `--no-hook` if automatic sending is paused. The `Stop` hook, `--send`, and `--record --detach` do not print this line, so if you only use automatic sending, run `--status` to check for a different version. The CLI compares the versions locally and does not send its own version to the server. Its `User-Agent` is always `embercline-client`, with no version, OS, or runtime information.
+When the installed CLI and the server have different versions, running the CLI without a mode flag or with `--read-only` prints one line to `stderr` with both versions and the update command. `--status` prints the same line, without network access, when the `server_version` saved by the last send differs from the installed version. The command uses the server URL saved in `config.json`, and includes `--no-hook` if automatic sending is paused. The `Stop` hook and `--send` do not print this line, so if you only use automatic sending, run `--status` to check for a different version. The CLI compares the versions locally and does not send its own version to the server. Its `User-Agent` is always `embercline-client`, with no version, OS, or runtime information.

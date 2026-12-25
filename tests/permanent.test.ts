@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import childProcess, { type SpawnOptions, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
 import { once } from "node:events";
 import fs, {
   chmodSync,
@@ -36,18 +35,13 @@ import { pathToFileURL } from "node:url";
 import { inspect } from "node:util";
 import {
   acquireStateLock,
-  buildConversationTurn,
   CLIENT_VERSION,
   fetchWeatherSnapshot,
   LOCK_STALE_TTL_MS,
   MAX_STDIN_BYTES,
-  parseArgs,
-  postRecordObservation,
   prepareStateFile,
   probeAndCleanStaleLock,
-  recordConversationTurn,
   releaseStateLock,
-  removeInvalidRecordStatus,
   runMain,
   supportsEnvProxy,
 } from "../client/embercline-hook.mjs";
@@ -3267,12 +3261,7 @@ test("batches observations (max 64), commits cursors only after HTTP 2xx, reads 
     if (url.origin !== baseUrl) {
       throw new TypeError("fetch failed");
     }
-    const kind =
-      init?.method !== "POST"
-        ? "weather"
-        : String(init.body).startsWith('{"observations"')
-          ? "batch"
-          : "single";
+    const kind = init?.method === "POST" ? "observations" : "weather";
     userAgents.add(`${kind}: ${new Headers(init?.headers).get("user-agent")}`);
     if (redirectMode) {
       if (init?.redirect === "error") {
@@ -3298,10 +3287,8 @@ test("batches observations (max 64), commits cursors only after HTTP 2xx, reads 
     receivedRequests.push({ method, url: reqUrl, body });
     return Response.json({
       accepted: true,
-      recorded: body.dry_run !== true,
-      accepted_count: Array.isArray(body.observations)
-        ? body.observations.length
-        : 1,
+      recorded: true,
+      accepted_count: (body.observations as unknown[]).length,
       ...("query" in body && {
         snapshot: {
           generated_at: iso(nowSec),
@@ -3528,496 +3515,10 @@ test("batches observations (max 64), commits cursors only after HTTP 2xx, reads 
     assert.equal(readFileSync(lockTestPath, "utf8"), "999999\n");
     rmSync(lockTestPath);
 
-    // 5. --record sends a turn that can be measured against the last one of its conversation
-    const recordArgs = words(
-      `--record --conversation a --started-at ${nowSec} --model gpt-5 --total-input-tokens 30661 --cache-read-tokens 11578 --url ${baseUrl}`,
-    );
-    const testSendArgs = [...recordArgs, "--test-send"];
-    /** Saves a last turn next to a state file, 45 seconds before the turn of `recordArgs` */
-    const seedTurn = (stateFile: string) => {
-      const digest = createHash("sha256").update("a").digest("hex");
-      const turn = {
-        last_epoch: nowSec - 45,
-        last_model: "gpt-5",
-        last_total_tokens: 11577,
-        updated_epoch: nowSec,
-      };
-      mkdirSync(dirname(stateFile), { recursive: true });
-      writeFileSync(
-        join(dirname(stateFile), "record-conversations.json"),
-        JSON.stringify({
-          version: 1,
-          conversations: { [`live:${digest}`]: turn, [`test:${digest}`]: turn },
-        }),
-      );
-    };
-    const lastBody = () => receivedRequests.at(-1)?.body;
-    const recordHome = join(tmpRoot, "record-home");
-    const recordPath = join(recordHome, "record-status.json");
-    const recordEnv = {
-      AGY_HOME_DIR: recordHome,
-      AGY_HOOKS_FILE: join(recordHome, "hooks.json"),
-      EMBERCLINE_CONFIG_FILE: join(recordHome, "config.json"),
-      EMBERCLINE_STATE_FILE: join(recordHome, "state.json"),
-    };
-    const lastRecord = async () => {
-      const requestsBefore = totalRequests;
-      const filesBefore = existsSync(recordHome) && readdirSync(recordHome);
-      const { stdout } = await runMainInProcess(["--status"], {
-        envOverrides: recordEnv,
-      });
-      assert.equal(totalRequests, requestsBefore);
-      assert.deepEqual(
-        existsSync(recordHome) && readdirSync(recordHome),
-        filesBefore,
-      );
-      return JSON.parse(stdout).last_record;
-    };
-    seedTurn(recordEnv.EMBERCLINE_STATE_FILE);
-    const recTestSend = await runMainInProcess(testSendArgs, {
-      envOverrides: recordEnv,
-    });
-    assert.deepEqual(readdirSync(recordHome), ["record-conversations.json"]);
-    assert.equal(await lastRecord(), null);
-    assert.equal(JSON.parse(recTestSend.stdout).recorded, false);
-    const turnBody = () => {
-      const { observation } = lastBody() as {
-        observation: { age_seconds: number };
-      };
-      const { age_seconds } = observation;
-      assert.ok(age_seconds >= 0);
-      return {
-        observation: {
-          model: "gpt-5",
-          gap_seconds: 45,
-          age_seconds,
-          cache_hit: true,
-          context_tokens_band: "0_32k",
-        },
-      };
-    };
-    assert.deepEqual(lastBody(), { ...turnBody(), dry_run: true });
-    const recordTurn = (url = baseUrl) => {
-      seedTurn(recordEnv.EMBERCLINE_STATE_FILE);
-      return runMainInProcess([...recordArgs.slice(0, -1), url], {
-        envOverrides: recordEnv,
-      });
-    };
-    await recordTurn();
-    assert.deepEqual(lastBody(), turnBody());
-    // The result goes to its own file with exactly these fields; the state file is not created
-    const recorded = await lastRecord();
-    assert.ok(recorded.attempted_epoch >= nowSec);
-    const okRecord = {
-      attempted_epoch: recorded.attempted_epoch,
-      ok_epoch: recorded.attempted_epoch,
-      result: "ok",
-      http_status: 200,
-      sent_count: 1,
-    };
-    assert.deepEqual(JSON.parse(readFileSync(recordPath, "utf8")), {
-      version: 1,
-      last_record: okRecord,
-    });
-    assert.equal(statSync(recordPath).mode & 0o777, 0o600);
-    assert.deepEqual(readdirSync(recordHome).sort(), [
-      "record-conversations.json",
-      "record-status.json",
-    ]);
-
-    // Failures replace the result and keep ok_epoch; an older attempt does not replace a newer one
-    const storeRecord = (last_record: object) =>
-      writeFileSync(recordPath, JSON.stringify({ version: 1, last_record }));
-    storeRecord({ ...okRecord, attempted_epoch: 5, ok_epoch: 5 });
-    try {
-      for (const status of [503, 403]) {
-        rejectWith = () => new Response("", { status });
-        await assert.rejects(recordTurn());
-        const failed = await lastRecord();
-        assert.deepEqual(failed, {
-          attempted_epoch: failed.attempted_epoch,
-          ok_epoch: 5,
-          result: "http_error",
-          http_status: status,
-          sent_count: 0,
-        });
-        assert.ok(failed.attempted_epoch >= nowSec);
-      }
-    } finally {
-      rejectWith = null;
-    }
-    await assert.rejects(recordTurn("http://127.0.0.1:1"));
-    const unreachable = await lastRecord();
-    assert.deepEqual(unreachable, {
-      attempted_epoch: unreachable.attempted_epoch,
-      ok_epoch: 5,
-      result: "network_error",
-      http_status: null,
-      sent_count: 0,
-    });
-    const newerRecord = { ...unreachable, attempted_epoch: nowSec + 1000 };
-    storeRecord(newerRecord);
-    await recordTurn();
-    const kept = await lastRecord();
-    assert.ok(kept.ok_epoch >= nowSec);
-    assert.deepEqual(kept, { ...newerRecord, ok_epoch: kept.ok_epoch });
-
-    // An invalid file stops --status and names the file; the install removes it, --record replaces it
-    const { sent_count: _, ...missingField } = okRecord;
-    for (const invalid of [
-      "{",
-      JSON.stringify({ version: 1, last_record: null }),
-      JSON.stringify({ version: 1, last_record: okRecord, model: "gpt-5" }),
-      ...[
-        missingField,
-        { ...okRecord, model: "gpt-5" },
-        { ...okRecord, http_status: "200" },
-        { ...okRecord, http_status: 503 },
-        { ...okRecord, sent_count: 2 },
-      ].map((last_record) => JSON.stringify({ version: 1, last_record })),
-    ]) {
-      writeFileSync(recordPath, invalid);
-      await assert.rejects(lastRecord(), (err: Error) =>
-        err.message.includes(recordPath),
-      );
-      assert.equal(
-        removeInvalidRecordStatus(recordEnv.EMBERCLINE_STATE_FILE),
-        recordPath,
-      );
-      assert.equal(existsSync(recordPath), false);
-    }
-    writeFileSync(recordPath, "{");
-    await recordTurn();
-    assert.equal((await lastRecord()).result, "ok");
-
-    // A result that cannot be saved is a warning; the accepted POST still succeeds
-    rmSync(recordPath);
-    mkdirSync(recordPath);
-    const unsaved = await recordTurn();
-    assert.equal(JSON.parse(unsaved.stdout).accepted, true);
-    assert.match(
-      unsaved.stderr,
-      /^embercline-hook: warning: could not save the send result to [^\n]+\n$/,
-    );
-    const countBeforeBadTestSend = receivedRequests.length;
-    await assert.rejects(
-      runMainInProcess([...testSendArgs, "--detach"]),
-      /Cannot combine --test-send with --detach/,
-    );
-    for (const modeArgs of [
-      [],
-      ["--read-only"],
-      ["--send", "--transcript", transcriptPath],
-      ["--dry-run", transcriptPath],
-      ["--hook"],
-    ]) {
-      await assert.rejects(
-        runMainInProcess([...modeArgs, "--test-send", "--url", baseUrl]),
-        /only supported with --record/,
-      );
-    }
-    assert.equal(receivedRequests.length, countBeforeBadTestSend);
-
-    // --record --conversation compares each turn with the last one of the same name
+    // 5. Proxy variables
     {
-      const dir = join(tmpRoot, "conversation-home");
-      const file = join(dir, "record-conversations.json");
-      const status = join(dir, "record-status.json");
-      const convState = join(dir, "state.json");
-      const name = "secret name";
-      const digest = createHash("sha256").update(name).digest("hex");
-      const turnArgs = (
-        model: string,
-        total: number,
-        conversation = name,
-        startedAt = nowSec,
-      ) => [
-        "--record",
-        "--conversation",
-        conversation,
-        "--started-at",
-        String(startedAt),
-        "--model",
-        model,
-        "--total-input-tokens",
-        String(total),
-        "--cache-read-tokens",
-        "1",
-      ];
-      const at = (
-        nowEpoch: number,
-        total: number,
-        {
-          model = "gpt-5-high",
-          conversation = name,
-          testSend = false,
-          startedAt = nowEpoch,
-        } = {},
-      ) =>
-        recordConversationTurn({
-          turn: buildConversationTurn(
-            parseArgs(turnArgs(model, total, conversation, startedAt)),
-            startedAt,
-          ),
-          endpointUrl: baseUrl,
-          statePath: convState,
-          testSend,
-          clock: () => nowEpoch,
-        });
-      const skipped = (reason: string) => ({ skipped: true, reason });
-      const stored = () => JSON.parse(readFileSync(file, "utf8"));
-      const sentBody = (gap: number, age = 0, band = "0_32k") => ({
-        observation: {
-          model: "gpt-5",
-          gap_seconds: gap,
-          age_seconds: age,
-          cache_hit: false,
-          context_tokens_band: band,
-        },
-      });
-
-      // Rejected arguments neither send nor write
-      const requestsBefore = totalRequests;
-      for (const [bad, message] of [
-        [turnArgs("gpt-5", 9, ""), /non-empty name/],
-        [turnArgs("bad/model", 9), /Invalid --model/],
-        [turnArgs("gpt-5", 0), /--total-input-tokens must be >= 1/],
-        [turnArgs("gpt-5", -1), /Invalid integer for --total-input-tokens/],
-        [
-          turnArgs("gpt-5", 9).with(-1, "-1"),
-          /Invalid integer for --cache-read-tokens/,
-        ],
-        [
-          turnArgs("gpt-5", 9).with(-1, "10"),
-          /--cache-read-tokens must be <= 9 /,
-        ],
-        [["--read-only", "--total-input-tokens", "9"], /only supported with/],
-        [["--read-only", "--conversation", "x"], /only supported with/],
-      ] as Array<[string[], RegExp]>) {
-        await assert.rejects(
-          runMainInProcess([...bad, "--url", baseUrl], {
-            envOverrides: { EMBERCLINE_STATE_FILE: convState },
-          }),
-          message,
-        );
-      }
-      for (const taken of [
-        "Record-Conversations.json",
-        "record-conversations.json.lock",
-      ]) {
-        await assert.rejects(
-          runMainInProcess([...turnArgs("gpt-5", 9), "--url", baseUrl], {
-            envOverrides: { EMBERCLINE_STATE_FILE: join(dir, taken) },
-          }),
-          /must not be named/,
-        );
-      }
-      assert.equal(totalRequests, requestsBefore);
-      assert.equal(existsSync(dir), false);
-
+      const dir = join(tmpRoot, "proxy-home");
       mkdirSync(dir);
-      writeFileSync(convState, "untouched");
-      const t = nowSec;
-      // Both times run from the start of the request, not from the end of a 60-second response
-      assert.deepEqual(
-        await at(t, 5000, { startedAt: t - 65 }),
-        skipped("first_turn"),
-      );
-      assert.deepEqual(stored(), {
-        version: 1,
-        conversations: {
-          [`live:${digest}`]: {
-            last_epoch: t - 65,
-            last_model: "gpt-5-high",
-            last_total_tokens: 5000,
-            updated_epoch: t,
-          },
-        },
-      });
-      assert.equal(statSync(file).mode & 0o777, 0o600);
-
-      // The last turn is removed and the lock released before the POST
-      onPost = () => {
-        assert.deepEqual(stored().conversations, {});
-        assert.deepEqual(memory.temporary(), []);
-      };
-      try {
-        assert.equal(
-          (await at(t, 6000, { model: " GPT-5-High ", startedAt: t - 60 }))
-            .accepted,
-          true,
-        );
-      } finally {
-        onPost = null;
-      }
-      assert.deepEqual(lastBody(), sentBody(5, 60));
-      const sentTurn = stored().conversations[`live:${digest}`];
-      assert.equal(sentTurn.last_epoch, t - 60);
-      assert.equal(sentTurn.updated_epoch, t);
-      const sentRecord = JSON.parse(readFileSync(status, "utf8"));
-      assert.equal(sentRecord.last_record.result, "ok");
-
-      for (const [epoch, total, model, reason] of [
-        [t + 10, 7000, "gpt-6-high", "model_mismatch"],
-        [t + 20, 128_000, "gpt-6-low", "model_mismatch"],
-        [t + 30, 127_999, "gpt-6-low", "input_tokens_decreased"],
-      ] as const) {
-        assert.deepEqual(await at(epoch, total, { model }), skipped(reason));
-      }
-      assert.equal(
-        (await at(t + 41, 128_500, { model: "gpt-6-low" })).accepted,
-        true,
-      );
-      assert.deepEqual(lastBody(), {
-        observation: {
-          ...sentBody(11, 0, "32k_128k").observation,
-          model: "gpt-6",
-        },
-      });
-
-      // Skipped turns are saved without the reason and keep ok_epoch
-      const late = t + 41 + 3601;
-      const model = "gpt-6-low";
-      assert.deepEqual(await at(late, 4100, { model }), skipped("first_turn"));
-      assert.deepEqual(JSON.parse(readFileSync(status, "utf8")), {
-        version: 1,
-        last_record: {
-          attempted_epoch: late,
-          ok_epoch: t + 41,
-          result: "skipped",
-          http_status: null,
-          sent_count: 0,
-        },
-      });
-      const shown = await runMainInProcess(["--status"], {
-        envOverrides: {
-          ...recordEnv,
-          EMBERCLINE_STATE_FILE: join(dir, "none"),
-        },
-      });
-      assert.equal(JSON.parse(shown.stdout).last_record.result, "skipped");
-      assert.deepEqual(
-        await at(late + 1, 5000, { model }),
-        skipped("input_too_short"),
-      );
-      // A turn from the future is forgotten
-      assert.deepEqual(
-        await at(late, 5000, { model }),
-        skipped("gap_out_of_range"),
-      );
-      assert.deepEqual(stored().conversations, {});
-
-      // A request that is too old once the lock is held changes nothing; 3,600 seconds is accepted
-      await at(late, 5000, { startedAt: late - 3600 });
-      const files = () => [file, status].map((f) => readFileSync(f, "utf8"));
-      const filesBefore = files();
-      await assert.rejects(
-        at(late + 1, 5000, { startedAt: late - 3600 }),
-        /--started-at must be at most 3600 seconds ago/,
-      );
-      assert.deepEqual(files(), filesBefore);
-
-      // A failed send leaves no turn to compare with
-      await at(late, 5000);
-      rejectWith = () => new Response("", { status: 503 });
-      try {
-        await assert.rejects(at(late + 1, 5000), /failed with HTTP 503$/);
-      } finally {
-        rejectWith = null;
-      }
-      assert.deepEqual(await at(late + 2, 5100), skipped("first_turn"));
-      await at(late + 5, 5200);
-      assert.deepEqual(lastBody(), sentBody(3));
-
-      // A turn recorded during the POST is not replaced by the older one
-      let during: Promise<unknown> | null = null;
-      onPost = () => {
-        onPost = null;
-        during = at(late + 8, 5400);
-      };
-      await at(late + 7, 5300);
-      assert.deepEqual(await during, skipped("first_turn"));
-      assert.equal(
-        stored().conversations[`live:${digest}`].last_epoch,
-        late + 8,
-      );
-
-      // --test-send has its own turns and leaves the others and the result alone
-      const live = stored().conversations;
-      const statusBefore = readFileSync(status, "utf8");
-      const test = { testSend: true };
-      assert.deepEqual(await at(late + 9, 5000, test), skipped("first_turn"));
-      await at(late + 10, 5000, test);
-      assert.deepEqual(lastBody(), {
-        ...sentBody(1),
-        dry_run: true,
-      });
-      assert.deepEqual(
-        await at(late + 11, 5000, { ...test, model: "gpt-6" }),
-        skipped("model_mismatch"),
-      );
-      const { [`test:${digest}`]: testTurn, ...others } =
-        stored().conversations;
-      assert.equal(testTurn.last_model, "gpt-6");
-      assert.deepEqual(others, live);
-      assert.equal(readFileSync(status, "utf8"), statusBefore);
-
-      // Every write removes the turns of the other conversations after 60 minutes
-      await at(late + 11 + 3600, 5000, { conversation: "b" });
-      assert.equal(Object.keys(stored().conversations).length, 2);
-      await at(late + 12 + 3600, 5000, { conversation: "b" });
-      assert.equal(Object.keys(stored().conversations).length, 1);
-
-      // Invalid contents are replaced; a file that cannot be read stops the run before sending
-      const cli = () =>
-        runMainInProcess([...turnArgs("gpt-5", 5000), "--url", baseUrl], {
-          envOverrides: { EMBERCLINE_STATE_FILE: convState },
-        });
-      for (const invalid of [
-        "{",
-        '{"version":1,"conversations":{"x":{}}}',
-        JSON.stringify({
-          version: 1,
-          conversations: { [`live:${digest}`]: { ...testTurn, name } },
-        }),
-      ]) {
-        writeFileSync(file, invalid);
-        const recreated = await cli();
-        assert.deepEqual(JSON.parse(recreated.stdout), skipped("first_turn"));
-        assert.match(
-          recreated.stderr,
-          /^embercline-hook: recreated [^\n]+ because its contents were not valid\n$/,
-        );
-      }
-      rmSync(file);
-      mkdirSync(file);
-      const beforeUnreadable = totalRequests;
-      await assert.rejects(cli(), /Cannot read record conversations file/);
-      assert.equal(totalRequests, beforeUnreadable);
-      assert.equal(readFileSync(convState, "utf8"), "untouched");
-      assert.deepEqual(readdirSync(dir).sort(), [
-        "record-conversations.json",
-        "record-status.json",
-        "state.json",
-      ]);
-    }
-
-    // While the Stop hook is registered, --record stops before any request, write, or spawn
-    {
-      const dir = join(tmpRoot, "registered-home");
-      const hooks = join(dir, "hooks.json");
-      const registered = JSON.stringify({
-        embercline: { Stop: [{ command: "x" }] },
-      });
-      mkdirSync(dir);
-      const run = (cliArgs: string[]) =>
-        runMainInProcess(cliArgs, {
-          envOverrides: {
-            AGY_HOOKS_FILE: hooks,
-            EMBERCLINE_STATE_FILE: join(dir, "state.json"),
-          },
-        });
-      const records = [recordArgs, [...recordArgs, "--detach"]];
       let spawns = 0;
       let spawnedArgs: string[] = [];
       let spawnedEnv: NodeJS.ProcessEnv | undefined;
@@ -4034,70 +3535,6 @@ test("batches observations (max 64), commits cursors only after HTTP 2xx, reads 
       }) as unknown as typeof childProcess.spawn;
       syncBuiltinESMExports();
       try {
-        const before = totalRequests;
-        // So do a missing or invalid argument and --gap without a registration
-        const startedAt = (value: string) =>
-          recordArgs.with(recordArgs.indexOf("--started-at") + 1, value);
-        for (const [bad, message] of [
-          ...[
-            "--conversation",
-            "--started-at",
-            "--model",
-            "--total-input-tokens",
-            "--cache-read-tokens",
-          ].map((flag) => [
-            recordArgs.toSpliced(recordArgs.indexOf(flag), 2),
-            new RegExp(`--record requires ${flag} <`),
-          ]),
-          [[...recordArgs, "--gap", "1"], /--gap is only supported with/],
-          [startedAt(""), /Invalid integer for --started-at/],
-          [startedAt("abc"), /Invalid integer for --started-at/],
-          [startedAt("1.5"), /Invalid integer for --started-at/],
-          [startedAt("-1"), /Invalid integer for --started-at/],
-          [startedAt("0"), /--started-at must be >= 1/],
-          [startedAt(String(nowSec + 1000)), /not be in the future/],
-          [startedAt(String(nowSec - 3601)), /at most 3600 seconds ago/],
-        ] as Array<[string[], RegExp]>) {
-          for (const args of [bad, [...bad, "--detach"]]) {
-            await assert.rejects(run(args), message);
-          }
-        }
-        await assert.rejects(
-          run(["--read-only", "--started-at", String(nowSec)]),
-          /only supported with --record$/,
-        );
-        assert.deepEqual(readdirSync(dir), []);
-        for (const [contents, message] of [
-          [registered, /twice.+--read-only.+--no-hook.+--test-send/s],
-          ["{", /is not valid JSON$/],
-        ] as const) {
-          writeFileSync(hooks, contents);
-          for (const args of records) {
-            await assert.rejects(run(args), message);
-          }
-        }
-        assert.equal(totalRequests, before);
-        assert.equal(spawns, 0);
-        assert.deepEqual(readdirSync(dir), ["hooks.json"]);
-
-        writeFileSync(hooks, registered);
-        seedTurn(join(dir, "state.json"));
-        await run(testSendArgs);
-        assert.equal(totalRequests, before + 1);
-
-        // A link without a target is not a registration
-        rmSync(hooks);
-        symlinkSync("missing.json", hooks);
-        await run(recordArgs);
-        assert.equal(totalRequests, before + 2);
-        await run([...recordArgs, "--detach"]);
-        assert.equal(totalRequests, before + 2);
-        assert.equal(spawns, 1);
-        assert.deepEqual(
-          parseArgs(spawnedArgs.slice(1)),
-          parseArgs(recordArgs),
-        );
-
         // Only with a proxy variable does a child get more than the environment of its parent.
         // A proxy that cannot be used stops every run by hand before a request, write, or spawn,
         // and the --send child of the hook records the failure.
@@ -4117,24 +3554,13 @@ test("batches observations (max 64), commits cursors only after HTTP 2xx, reads 
           return Object.fromEntries(childOnly);
         };
         const usable = { https_proxy: "http://127.0.0.1:1" };
-        for (const args of [
-          ["--hook", ...send],
-          [...recordArgs, "--detach"],
-        ]) {
-          assert.deepEqual(await childEnv(args, { HTTP_PROXY: "" }), {});
-          assert.deepEqual(await childEnv(args, usable), {
-            NODE_USE_ENV_PROXY: "1",
-          });
-        }
-        await childEnv(["--hook", ...send], usable);
+        const hook = ["--hook", ...send];
+        assert.deepEqual(await childEnv(hook, { HTTP_PROXY: "" }), {});
+        assert.deepEqual(await childEnv(hook, usable), {
+          NODE_USE_ENV_PROXY: "1",
+        });
         const sendArgs = spawnedArgs.slice(1);
-        const byHand = [
-          send,
-          ["--read-only", "--url", baseUrl],
-          sendArgs,
-          recordArgs,
-          testSendArgs,
-        ];
+        const byHand = [send, ["--read-only", "--url", baseUrl], sendArgs];
         const proxyState = join(dir, "proxy");
         const beforeProxy = totalRequests;
         const spawnsBefore = spawns;
@@ -4191,7 +3617,7 @@ test("batches observations (max 64), commits cursors only after HTTP 2xx, reads 
           });
           try {
             const env = { ...proxyEnv, ...unusable };
-            for (const args of [...byHand, [...recordArgs, "--detach"]]) {
+            for (const args of byHand) {
               await assert.rejects(
                 runMainInProcess(args, { envOverrides: env }),
                 { message: problem },
@@ -4199,7 +3625,7 @@ test("batches observations (max 64), commits cursors only after HTTP 2xx, reads 
             }
             assert.equal(spawns, spawnsBefore);
             assert.equal(existsSync(proxyState), false);
-            const added = await childEnv(["--hook", ...send], unusable);
+            const added = await childEnv(hook, unusable);
             await runMainInProcess(sendArgs, {
               envOverrides: { ...env, ...added },
             });
@@ -4348,37 +3774,32 @@ test("batches observations (max 64), commits cursors only after HTTP 2xx, reads 
       EMBERCLINE_STATE_FILE: rejectedStatePath,
     };
     const sendArgs = ["--send", "--transcript", transcriptPath];
+    const defaultArgs = [transcriptPath, "--url", baseUrl];
     try {
       // Every mode prints through the same function, so one of them covers the other bodies
       for (const [cliArgs, respond, message] of [
-        ...[
-          testSendArgs,
-          recordArgs,
-          [transcriptPath, "--url", baseUrl],
-          [...sendArgs, "--url", baseUrl],
-        ].map((args) => [
+        ...[defaultArgs, [...sendArgs, "--url", baseUrl]].map((args) => [
           args,
           () => Response.json(rejection(7), { status: 400 }),
           printed(7),
         ]),
         [
-          testSendArgs,
+          defaultArgs,
           () => Response.json(rejection(5), { status: 400 }),
           printed(5),
         ],
         [
-          testSendArgs,
+          defaultArgs,
           () => new Response("<html>", { status: 400 }),
           statusLine,
         ],
         [
-          testSendArgs,
+          defaultArgs,
           () => Response.json({ message: "x", errors: [1] }, { status: 400 }),
           statusLine,
         ],
       ] as Array<[string[], () => Response, string]>) {
         rejectWith = respond;
-        seedTurn(rejectedStatePath);
         await assert.rejects(
           runMainInProcess(cliArgs, { envOverrides: rejectedEnv }),
           { message },
@@ -4391,10 +3812,9 @@ test("batches observations (max 64), commits cursors only after HTTP 2xx, reads 
     assert.equal(rejectedState.last_send?.http_status, 400);
     assert.equal(rejectedState.conversations[convId]?.last_step_index ?? 1, 1);
     rejectWith = () => Response.json(rejection(7), { status: 400 });
-    seedTurn(rejectedStatePath);
     const rejectedRun = await runEntry(
       join(import.meta.dirname, "../client/embercline-hook.mjs"),
-      testSendArgs,
+      defaultArgs,
       { ...process.env, ...cliEnv, ...rejectedEnv },
       { exits: true },
     ).finally(() => {
@@ -4418,13 +3838,7 @@ test("batches observations (max 64), commits cursors only after HTTP 2xx, reads 
       const configPath = join(updateHome, "config.json");
       const hooksPath = join(updateHome, "hooks.json");
       const sender = ["--transcript", transcriptPath, "--url", updateUrl];
-      const record = [...recordArgs.slice(0, -1), updateUrl];
-      const manualModes = [
-        ["--read-only", "--url", updateUrl],
-        sender,
-        record,
-        [...record, "--test-send"],
-      ];
+      const manualModes = [["--read-only", "--url", updateUrl], sender];
       const mockFetch = globalThis.fetch;
       let reply: { status: number; version: string | null; body: BodyInit };
       let runs = 0;
@@ -4440,9 +3854,6 @@ test("batches observations (max 64), commits cursors only after HTTP 2xx, reads 
       ) => {
         reply = { status, version, body };
         const stateFile = join(updateHome, `${runs++}`, "state.json");
-        if (cliArgs.includes("--record")) {
-          seedTurn(stateFile);
-        }
         const env = {
           AGY_HOME_DIR: tmpRoot,
           AGY_HOOKS_FILE: hooksPath,
@@ -4561,24 +3972,18 @@ test("batches observations (max 64), commits cursors only after HTTP 2xx, reads 
     }
 
     // An unknown option stops every mode, and two modes do not combine (0 HTTP requests)
-    const countBeforeBadRecord = receivedRequests.length;
+    const countBeforeBadOption = receivedRequests.length;
     await assert.rejects(
-      runMainInProcess(["--read-only", ...recordArgs]),
-      /Conflicting mode flag: --record/,
+      runMainInProcess(["--read-only", "--send"]),
+      /Conflicting mode flag: --send/,
     );
-    for (const mode of [
-      [],
-      ["--send"],
-      ["--dry-run"],
-      ["--read-only"],
-      recordArgs,
-    ]) {
+    for (const mode of [[], ["--send"], ["--dry-run"], ["--read-only"]]) {
       await assert.rejects(
         runMainInProcess([...mode, "--url", baseUrl, "--unknown", "x"]),
         { message: "Unknown option: --unknown" },
       );
     }
-    assert.equal(receivedRequests.length, countBeforeBadRecord);
+    assert.equal(receivedRequests.length, countBeforeBadOption);
 
     // 6. HTTPS mandatory + loopback HTTP only + redirect: "error"
     assert.equal(isLoopbackHost("127.0.0.1"), true);
@@ -4612,16 +4017,15 @@ test("batches observations (max 64), commits cursors only after HTTP 2xx, reads 
       assert.throws(() => normalizeEndpointUrl(badUrl));
     }
 
-    const turnObservation = {
-      model: "gpt-5",
-      gap_seconds: 45,
-      age_seconds: 0,
-      cache_hit: true,
-      context_tokens_band: "0_32k" as const,
-    };
     redirectMode = true;
-    await assert.rejects(() =>
-      postRecordObservation(baseUrl, turnObservation, false, () => {}),
+    await assert.rejects(
+      () =>
+        runMainInProcess([transcriptPath, "--url", baseUrl], {
+          envOverrides: {
+            EMBERCLINE_STATE_FILE: join(tmpRoot, "redirect-state/state.json"),
+          },
+        }),
+      /unexpected redirect/,
     );
     await assert.rejects(() => fetchWeatherSnapshot(baseUrl, {}, () => {}));
     redirectMode = false;
@@ -4753,7 +4157,6 @@ test("batches observations (max 64), commits cursors only after HTTP 2xx, reads 
         client_version: packageJson.version,
         endpoint_url: baseUrl,
         stop_hook_registered: false,
-        last_record: null,
       });
       const { oldest_pending_age_seconds: age, ...counts } = recent;
       assert.deepEqual(counts, {
@@ -4908,11 +4311,6 @@ test("batches observations (max 64), commits cursors only after HTTP 2xx, reads 
     const hookHelp = (await runMainInProcess(["--help"])).stdout;
     assert.match(hookHelp, /sent_steps: /);
     assert.match(hookHelp, / sent: .*hits and\n +total per model /);
-    assert.match(
-      hookHelp,
-      /input_too_short \(previous total\n +input below 4101\)/,
-    );
-    assert.match(hookHelp, /--started-at <sec> +Unix epoch seconds when /);
     assert.match(hookHelp, /--version +Prints the version of this client/);
     assert.match(hookHelp, /--status +Prints client_version /);
 
@@ -5631,8 +5029,7 @@ test("batches observations (max 64), commits cursors only after HTTP 2xx, reads 
 
     // Every request names the client without a version
     assert.deepEqual([...userAgents].sort(), [
-      "batch: embercline-client",
-      "single: embercline-client",
+      "observations: embercline-client",
       "weather: embercline-client",
     ]);
 
@@ -5704,18 +5101,6 @@ test("installs, reinstalls, sends, and uninstalls at overridden paths without lo
     };
     const linkedPlace = `${linkedHooks} (symlink ${hooks})`;
     writeFileSync(state, "not a state", "utf8");
-    const record = join(other, "state/record-status.json");
-    writeFileSync(record, "not a record", "utf8");
-    const validRecord = JSON.stringify({
-      version: 1,
-      last_record: {
-        attempted_epoch: 2,
-        ok_epoch: 1,
-        result: "http_error",
-        http_status: 503,
-        sent_count: 0,
-      },
-    });
 
     const snapshot = (dir: string) =>
       readdirSync(dir, { recursive: true, withFileTypes: true })
@@ -5783,14 +5168,9 @@ test("installs, reinstalls, sends, and uninstalls at overridden paths without lo
     );
     assert.deepEqual(fileState(hooks), hooksBefore);
     const firstState = readJson(state);
-    assert.equal(existsSync(record), false);
-    writeFileSync(record, validRecord);
     const output = firstOutput + (await runShell(`${allPaths} ${install}`));
     // Only the first install replaced the invalid state; the second one kept it
     assert.equal(output.match(/recreated state file/g)?.length, 1);
-    // The same holds for the record status file, which the first install removed
-    assert.equal(output.split(`removed ${record} because`).length, 2);
-    assert.equal(readFileSync(record, "utf8"), validRecord);
     assert.deepEqual(readJson(config), {
       url: `${origin}/other`,
     });
@@ -6249,7 +5629,6 @@ ${statusCommand}`,
     assert.equal(status.endpoint_url, `${origin}/other`);
     assert.equal(status.stop_hook_registered, true);
     assert.deepEqual(status.last_send, readJson(state).last_send);
-    assert.deepEqual(status.last_record, readJson(record).last_record);
 
     // Responses from while the hook is not registered are never sent, but the next one is paired
     // with them. Only an install that registers the hook anew changes a valid state.
@@ -6374,9 +5753,6 @@ ${statusCommand}`,
     for (const prefix of [
       join(other, "state/.state.json"),
       join(other, "state/.state.json.lock"),
-      join(other, "state/.record-status.json"),
-      join(other, "state/.record-conversations.json"),
-      join(other, "state/.record-conversations.json.lock"),
       config,
       join(installDir, "filter.mjs"),
       join(installDir, "embercline-hook.mjs"),
@@ -6385,8 +5761,6 @@ ${statusCommand}`,
       writeFileSync(`${prefix}.${leftover}`, "");
     }
     writeFileSync(join(installDir, `install.sh.${leftover}.marked`), "");
-    writeFileSync(join(other, "state/record-conversations.json"), "");
-    writeFileSync(join(other, "state/record-conversations.json.lock"), "");
     // The installed copy is the script of its own shell, as in the printed command
     const uninstalled = await start(join(installDir, "install.sh"))(
       uninstallCommand,

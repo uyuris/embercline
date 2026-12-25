@@ -48,7 +48,7 @@ embercline --status
 
 ```json
 {
-  "client_version": "0.2.0",
+  "client_version": "0.3.0",
   "endpoint_url": "https://embercline.uyuris.dev",
   "stop_hook_registered": true,
   "last_send": {
@@ -60,9 +60,8 @@ embercline --status
       { "model": "gemini-4-neon", "gap_bucket_seconds": [0, 60], "hits": 2, "total": 2 },
       { "model": "gemini-4-neon", "gap_bucket_seconds": [1500, 1560], "hits": 1, "total": 1 }
     ],
-    "server_version": "0.2.0"
+    "server_version": "0.3.0"
   },
-  "last_record": null,
   "recent": {
     "window_minutes": 60,
     "conversations": 1,
@@ -76,7 +75,6 @@ embercline --status
 
 - `client_version` — 導入済みの CLI のバージョンです。`--version` でも同じ値を表示します。
 - `last_send` — 最後に試行した送信の結果です（試行が無ければ `null`）。`result` は `ok`・`http_error`・`network_error` のいずれか、`ok_epoch` は最後に成功した時刻で、その後に失敗しても保持されます。`sent` は、その実行で受理された観測の、モデルと 1 分ごとの経過時間の区間別の内訳です。`gap_bucket_seconds` は区間の `[開始, 終了]`（秒）、`hits` はヒットした件数、`total` は観測の件数です。区間は、分解能 1 分の Web 画面・API と同じです。受理された観測が無ければ `[]` です。`server_version` は、サーバーが配布している CLI のバージョンで、最後に受け取った値です（受け取っていなければ `null`）。その後に送信が失敗しても保持されます。
-- `last_record` — 最後に実行した `--record`（`--detach` を含む）の送信結果です（無ければ `null`）。項目は 5 つで、`result`・`http_status`・`attempted_epoch`・`ok_epoch` は `last_send` と同じ意味です。`sent_count` は、観測が受理されたとき `1`、それ以外は `0` です。`--record` がターンを送信しなかったとき、`result` は `skipped` になります。`--test-send` は含みません。
 - `recent` — 直近 60 分以内に更新されたトランスクリプトの集計です。`sent_steps` は保存済みカーソルまでのステップのうち除外されなかった件数、`pending_observations` は未送信の件数、`excluded_steps` は除外したステップの理由別の件数です。会話の最初の応答は、経過時間の起点となる前回のリクエストが無いため、`first_turn` として集計され、送信されません。
 
 `--version` は、導入済みの CLI のバージョンだけを表示します。通信も状態の読み書きも行いません。
@@ -146,4 +144,4 @@ curl -fsSL "https://embercline.uyuris.dev/install.sh" | sh -s -- --url "https://
 
 リポジトリを取得して導入した場合は、更新したリポジトリで `sh client/install.sh --url "https://embercline.uyuris.dev"` を実行します。正常な `state.json` はそのまま引き継がれ、送信済みの観測は再送されません。内容が不正な `state.json` や形式の異なる `state.json` は、その時点を導入時刻として作り直され、その旨が 1 行表示されます。
 
-導入済みの CLI とサーバーのバージョンが異なる場合、モードのフラグを付けない実行・`--read-only`・`--record` では、両方のバージョンと更新のコマンドが標準エラーに 1 行表示されます。`--status` は、最後の送信で保存した `server_version` が導入済みのバージョンと異なるとき、通信せずに同じ 1 行を表示します。コマンドには `config.json` に保存されたサーバーの URL が使われ、自動送信を停止しているときは `--no-hook` が付きます。`Stop` フック・`--send`・`--record --detach` では表示されないため、自動送信だけを使う場合は、`--status` でバージョンの違いを確認できます。バージョンは手元で比較し、CLI のバージョンはサーバーへ送信しません。`User-Agent` は常に `embercline-client` で、バージョン・OS・ランタイムの情報を含みません。
+導入済みの CLI とサーバーのバージョンが異なる場合、モードのフラグを付けない実行と `--read-only` では、両方のバージョンと更新のコマンドが標準エラーに 1 行表示されます。`--status` は、最後の送信で保存した `server_version` が導入済みのバージョンと異なるとき、通信せずに同じ 1 行を表示します。コマンドには `config.json` に保存されたサーバーの URL が使われ、自動送信を停止しているときは `--no-hook` が付きます。`Stop` フックと `--send` では表示されないため、自動送信だけを使う場合は、`--status` でバージョンの違いを確認できます。バージョンは手元で比較し、CLI のバージョンはサーバーへ送信しません。`User-Agent` は常に `embercline-client` で、バージョン・OS・ランタイムの情報を含みません。

@@ -2,13 +2,14 @@
 
 [日本語](harnesses-and-api.ja.md) | [README](../README.md)
 
-How to fetch the statistics as JSON from scripts, and how to send observations from environments where the CLI cannot read the `agy` logs.
+How to fetch the statistics as JSON from scripts, and how to send observations when `agy` runs in another environment.
 
 | Environment | Sending | Fetching |
 |---|---|---|
 | The CLI is installed where `agy` runs | No code required. The `Stop` hook or the default mode sends observations | [Default mode](#default-mode) |
+| The `agy` logs are in another directory, such as a read-only mount | [`AGY_HOME_DIR`](#logs-in-another-directory) with the default mode | [Default mode](#default-mode) |
 | Fetching only | None | [`--read-only` or `GET /api/v1/weather`](#fetching-without-sending) |
-| The CLI cannot read the `agy` logs | [`POST /api/v1/observations`](#sending-with-the-http-api) or [`--record`](#sending-with---record) | [`--read-only` or `GET /api/v1/weather`](#fetching-without-sending) |
+| Node.js is not available, or the `agy` logs cannot be read | [`POST /api/v1/observations`](#sending-with-the-http-api) | [`GET /api/v1/weather`](#fetching-without-sending) |
 
 ## Fetching Statistics
 
@@ -23,6 +24,21 @@ embercline --resolution 5 --window 60 --region self
 Reads `agy` transcripts updated within the last 60 minutes (or a specific file via `--transcript <path>`). Unsent observations are sent in chunks of up to 64 items via `POST /api/v1/observations` (`{ "observations": [...] }`), with `query` attached on the final chunk so `WeatherSnapshot` JSON is printed to `stdout` in the same round trip; if 0 observations are pending, it fetches `GET /api/v1/weather` and prints the same JSON format. Cursors in `state.json` advance only after HTTP `2xx` responses, so failed deliveries remain eligible for retry on the next run. It shares `state.json` with the `Stop` hook and does not read `stdin`.
 
 This works with or without the `Stop` hook. A response sent by one is not sent again by the other.
+
+### Logs in Another Directory
+
+To read the logs of an `agy` that runs elsewhere, such as in a container, set `AGY_HOME_DIR` to the absolute path of the directory that contains its `.gemini` directory:
+
+```sh
+AGY_HOME_DIR="/mnt/agy-home" \
+  EMBERCLINE_STATE_FILE="$HOME/.local/state/embercline/container.json" \
+  embercline --resolution 5 --window 60 --region self
+```
+
+- Under `AGY_HOME_DIR`, the CLI reads the conversation logs in `.gemini/antigravity-cli/brain/` and the four settings files listed in condition 5 of [Responses that are not sent](cli.md#responses-that-are-not-sent). It does not write there, so the directory can be mounted read-only.
+- If only the logs are there, without the settings files, condition 5 is not evaluated. The other conditions are.
+- The positions of the responses already sent are saved for each conversation ID in the file that `EMBERCLINE_STATE_FILE` selects (default: `~/.local/state/embercline/state.json`). To keep them apart for each environment, use a different file for each.
+- If the same log is read with two different state files, its responses are counted twice. This includes a `Stop` hook in the environment where `agy` runs.
 
 ### Fetching Without Sending
 
@@ -131,11 +147,11 @@ Example output for `--resolution 5 --window 60 --region self` from a connection 
 
 ## Sending Observations
 
-Use the methods in this section where the CLI cannot read the `agy` log files, such as a container that is separate from the machine running `agy`. They do not use the positions saved in `state.json`. If the `Stop` hook or the default mode also reads the log of the same response, that response is counted twice. If you install the CLI in such an environment, use `--no-hook`.
+Use the HTTP API where Node.js is not available or the `agy` log files cannot be read. It does not use the positions saved in `state.json`. If the `Stop` hook or the default mode also reads the log of the same response, that response is counted twice.
 
 No account or API key is required. A recorded observation appears in `GET /api/v1/weather` and the Web view from the first one.
 
-With `"dry_run": true` (`--test-send` in the CLI), the server returns how it interpreted the values without recording them. The examples below use this form.
+With `"dry_run": true`, the server returns how it interpreted the values without recording them. The examples below use this form.
 
 ### Observation Fields
 
@@ -157,6 +173,8 @@ Provide either `cache_hit` or all three token counts. With token counts, the ser
 An observation with `cache_hit` and no `context_tokens_band` is counted only in `series`. With token counts, the server determines the range from `previous_total_input_tokens` and counts the observation in both `series` and `context_series`. If you also provide `context_tokens_band`, a range that does not match returns HTTP `400`. The server does not store the token counts.
 
 Both totals include cache reads and cache writes. For a response in an `agy` transcript, the total is `input_tokens + cache_read_tokens`.
+
+Each token count is the value for one response. The `usage` that `agy --output-format json` prints is the cumulative total of the conversation, so its values cannot be used as they are.
 
 `previous_total_input_tokens` must be at least `4101`. `agy` (Gemini 4) recomputes about 2,048 tokens at the end of the input on every turn even when the cache is active. When the previous total is 4,100 tokens or less, the cache-read count therefore does not exceed half of it, and the hit result cannot show whether the cache was still active.
 
@@ -249,45 +267,14 @@ If any item is invalid, no item in the request is recorded, and `errors` lists e
 - `errors` is an empty array when the request is rejected before its items are checked, such as for invalid JSON, more than 64 items, or an invalid `query`. `message` describes the reason.
 - The response does not include submitted values or the names of unknown keys.
 
-### Sending with `--record`
-
-`--record` compares a response with the previous one of the same conversation and sends one observation per command. The CLI keeps the previous response of each conversation and calculates the elapsed time and the previous total input. To do the calculation and the exclusions yourself, use the [HTTP API](#sending-with-the-http-api).
-
-While the `Stop` hook is registered, it stops with an error before sending or saving anything, because the hook sends the same responses. `--record --test-send` can still be used.
-
-Save the time right before each API request, and run the command once after its response ends. If one turn makes several API requests, do this for each of them:
-
-```sh
-STARTED_AT=$(date +%s)
-# Send the API request here and wait for the response to end
-embercline --record --conversation "$CONVERSATION_ID" \
-  --started-at "$STARTED_AT" --model "$MODEL" --total-input-tokens "$TOTAL_INPUT_TOKENS" --cache-read-tokens "$CACHE_READ_TOKENS" --detach
-```
-
-The next example only checks the evaluation, without recording. It prints `first_turn`, because it is the first response of that conversation:
-
-```sh
-embercline --record --conversation example --started-at "$(date +%s)" \
-  --model gemini-4-neon --total-input-tokens 6500 --cache-read-tokens 4800 --test-send
-```
-
-- The command sends `model`, `gap_seconds`, `age_seconds`, `cache_hit`, and `context_tokens_band`. It does not send the token counts.
-- Pass a different name for each conversation that runs in parallel. Neither the name nor its SHA-256 is sent to the server.
-- `--started-at` is required and takes the start time of the request as integer Unix seconds. A time in the future or more than 3600 seconds ago is an error, and nothing is sent or saved.
-- A response that cannot be measured is not sent. Without `--detach`, the command prints `{"skipped": true, "reason": "<reason>"}` and exits 0. The reasons are `first_turn` (no previous request started within 60 minutes before this one, or its send failed), `model_mismatch` (including an effort change), `input_tokens_decreased`, `input_too_short` (the previous total is 4,100 tokens or less), and `gap_out_of_range` (the previous request started later than this one).
-- `--total-input-tokens` and `--cache-read-tokens` take the same values as `total_input_tokens` and `cache_read_tokens` in [Observation fields](#observation-fields).
-- With `--test-send`, consecutive calls are evaluated in the same way without recording, and the saved responses of the same conversation without `--test-send` are not changed.
-
-`--test-send` cannot be combined with `--detach`, because a detached send does not print the response. To check the result of a detached send, run `--status` and read `last_record`.
-
 ### Custom Hooks
 
-`--record` applies the exclusions below except settings changes. If you send observations in another way, or your hook can detect settings changes, apply them yourself.
+When your own hook or harness sends observations with the HTTP API, apply the following.
 
 - **Exclude self-induced cache misses**: Skip the first turn of a conversation, turns immediately following a model or effort change, turns with settings changes, and turns where `total_input_tokens` is less than `previous_total_input_tokens`.
 - **Exclude short conversations**: Skip turns whose previous total input is 4,100 tokens or less. This also applies when you send `cache_hit`, because the server cannot check the token count in that form.
 - **Exclude out-of-range observations before sending**: Skip observations whose `gap_seconds` is outside `0..3600`, such as the first response after more than an hour away, and observations that are more than 3600 seconds old when sent (`age_seconds`). Advance the cursor past skipped observations so that they do not stay at the head of the queue.
-- **Batch per turn or detach**: Send all steps from a turn in `{ "observations": [...] }` requests, or spawn the sender in a detached session (`--detach`) so hook exit does not interrupt HTTP requests. Split the queue into requests of up to 64 items and 16 KiB each.
+- **Batch per turn, in a detached process**: Send all steps from a turn in `{ "observations": [...] }` requests. If a hook starts the sender in a detached process, the end of the hook does not interrupt the HTTP requests. Split the queue into requests of up to 64 items and 16 KiB each.
 - **Advance cursors after HTTP `2xx`**: Each time a request receives an HTTP `2xx` response, advance your local log cursor past the items in that request.
 - **Resend unchanged only after temporary failures**: Resend the same request after HTTP `429`, HTTP `5xx`, or a network error. After HTTP `400`, the same request is rejected again: remove the items listed in `errors[].index`, or stop sending.
 - **Set a `User-Agent`**: Send a `User-Agent` that identifies your client (e.g. `my-harness/1.0`). On servers hosted on Cloudflare, Browser Integrity Check can reject the default value of some HTTP libraries, such as Python's `urllib`, with HTTP `403`. The bundled CLI sends the fixed value `embercline-client`.

@@ -12,9 +12,9 @@ INSTALLED_COPY=0
 usage() {
   cat <<'EOF'
 Usage:
-  sh client/install.sh --url <EMBERCLINE_URL> [--no-hook]
+  sh client/install.sh --url <EMBERCLINE_URL> [--no-hook | --dry-run]
   sh client/install.sh --uninstall
-  curl -fsSL "<EMBERCLINE_URL>/install.sh" | sh -s -- --url "<EMBERCLINE_URL>" [--no-hook]
+  curl -fsSL "<EMBERCLINE_URL>/install.sh" | sh -s -- --url "<EMBERCLINE_URL>" [--no-hook | --dry-run]
 
 What it does:
   Registers an agy Stop hook that sends unsent prompt-cache observations from
@@ -24,18 +24,19 @@ What it does:
   Not sent: prompt text, file paths, conversation IDs.
   Check delivery: embercline --status
 
-Check the data before sending any:
-  1. Install with --no-hook
-  2. Print the observations that would be sent (no network requests, no file writes):
-     embercline --dry-run
-  3. Register the Stop hook to start sending:
-     sh ~/.local/share/embercline/install.sh --url <EMBERCLINE_URL>
+View the data without installing:
+  curl -fsSL "<EMBERCLINE_URL>/install.sh" | sh -s -- --url "<EMBERCLINE_URL>" --dry-run
+  Prints the observations built from the last 60 minutes of local agy records.
+  Installs no files and sends no observations. After installation, only
+  responses from after the Stop hook is registered are sent automatically.
 
 Options:
   --url <url>   Server base URL (or set EMBERCLINE_URL)
   --no-hook     Install scripts, config.json, and state.json without the Stop hook; if hooks.embercline is already registered,
                 remove only that entry. Run again without --no-hook to resume automatic sending
-  --uninstall   Remove installed scripts, config, state, last --record result, --record conversations, the embercline link, and hooks.embercline (does not require --url)
+  --dry-run     Print the observations that would be sent, without installing files or sending them
+                (cannot be combined with --no-hook or --uninstall)
+  --uninstall   Remove installed scripts, config, state, the embercline link, and hooks.embercline (does not require --url)
   -h, --help    Show this help and exit 0
 
 Paths:
@@ -43,13 +44,11 @@ Paths:
   2. ~/.config/embercline/config.json                                       (EMBERCLINE_CONFIG_FILE)
   3. ~/.gemini/config/hooks.json                                            (AGY_HOOKS_FILE, hooks.embercline is removed with --no-hook)
   4. ~/.local/state/embercline/state.json                                   (EMBERCLINE_STATE_FILE, kept if valid)
-  5. ~/.local/state/embercline/record-status.json                           (same directory as state.json, written by --record, kept if valid)
-  6. ~/.local/state/embercline/record-conversations.json                    (same directory as state.json, written by --record --conversation)
-  7. ~/.local/bin/embercline                                                (link to embercline-hook.mjs, created only by an install to the default directory)
+  5. ~/.local/bin/embercline                                                (link to embercline-hook.mjs, created only by an install to the default directory)
 
 Uninstall:
   sh ~/.local/share/embercline/install.sh --uninstall
-  (or remove the 7 paths and hooks.embercline in hooks.json manually)
+  (or remove the 5 paths and hooks.embercline in hooks.json manually)
 
 Environment overrides:
   EMBERCLINE_URL, EMBERCLINE_INSTALL_DIR, EMBERCLINE_CONFIG_FILE,
@@ -61,6 +60,7 @@ EOF
 URL="${EMBERCLINE_URL:-}"
 NO_HOOK=0
 UNINSTALL=0
+DRY_RUN=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --url)
@@ -84,6 +84,10 @@ while [ "$#" -gt 0 ]; do
       UNINSTALL=1
       shift 1
       ;;
+    --dry-run)
+      DRY_RUN=1
+      shift 1
+      ;;
     -h|--help)
       usage
       exit 0
@@ -95,6 +99,12 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+
+if [ "$DRY_RUN" -eq 1 ] && { [ "$NO_HOOK" -eq 1 ] || [ "$UNINSTALL" -eq 1 ]; }; then
+  echo "embercline-install: --dry-run cannot be combined with --no-hook or --uninstall" >&2
+  usage >&2
+  exit 1
+fi
 
 script_dir() {
   if [ -n "${0:-}" ] && [ -f "$0" ]; then
@@ -391,14 +401,8 @@ EOF
 
   STATE_DIR="$(dirname -- "$STATE_FILE")"
   STATE_TMP="${STATE_DIR%/}/.${STATE_FILE##*/}"
-  RECORD_STATUS_FILE="${STATE_DIR%/}/record-status.json"
-  RECORD_CONVERSATIONS_FILE="${STATE_DIR%/}/record-conversations.json"
-  RECORD_CONVERSATIONS_TMP="${STATE_DIR%/}/.record-conversations.json"
   rm -f "$STATE_FILE" "$STATE_TMP."$TMP_SUFFIX \
     "${STATE_FILE}.lock" "$STATE_TMP.lock."$TMP_SUFFIX
-  rm -f "$RECORD_STATUS_FILE" "${STATE_DIR%/}/.record-status.json."$TMP_SUFFIX
-  rm -f "$RECORD_CONVERSATIONS_FILE" "$RECORD_CONVERSATIONS_TMP."$TMP_SUFFIX \
-    "$RECORD_CONVERSATIONS_FILE.lock" "$RECORD_CONVERSATIONS_TMP.lock."$TMP_SUFFIX
   rmdir "$STATE_DIR" 2>/dev/null || true
 
   # Removed last so that a failure above leaves the local uninstaller in place.
@@ -413,8 +417,6 @@ EOF
   fi
   echo "embercline-install: removed config $CONFIG_FILE"
   echo "embercline-install: removed state $STATE_FILE"
-  echo "embercline-install: removed last --record result $RECORD_STATUS_FILE (if present)"
-  echo "embercline-install: removed --record conversations $RECORD_CONVERSATIONS_FILE (if present)"
   printf '%s\n' "embercline-install: removed hooks.embercline from $HOOKS_NAME (if present)"
   exit 0
 fi
@@ -476,6 +478,7 @@ EMBERCLINE_CHK_CONFIG_FILE="$CONFIG_FILE" \
 EMBERCLINE_CHK_STATE_FILE="$STATE_FILE" \
 EMBERCLINE_CHK_HOOKS_FILE="$HOOKS_FILE" \
 EMBERCLINE_CHK_NO_HOOK="$NO_HOOK" \
+EMBERCLINE_CHK_DRY_RUN="$DRY_RUN" \
 EMBERCLINE_CHK_COMMAND_LINK="$COMMAND_LINK" \
 node -e "$HOOKS_JS"'
 const major = Number(process.versions.node.split(".")[0]);
@@ -544,11 +547,14 @@ const installerUrl = rawBase
   : `${u.origin}/install.sh`;
 const endpointUrl = u.toString().replace(/\/+$/, "");
 const noHook = process.env.EMBERCLINE_CHK_NO_HOOK === "1";
-openHooks(
-  process.env.EMBERCLINE_CHK_HOOKS_FILE,
-  "nothing was changed; fix the file and run the install again",
-  noHook,
-);
+const dryRun = process.env.EMBERCLINE_CHK_DRY_RUN === "1";
+if (!dryRun) {
+  openHooks(
+    process.env.EMBERCLINE_CHK_HOOKS_FILE,
+    "nothing was changed; fix the file and run the install again",
+    noHook,
+  );
+}
 // Returns the directories that the registered command adds to PATH, without repeating one:
 // 1. The first absolute directory in PATH whose node is the one running this script. It is not
 //    resolved, so a link that a package manager updates stays usable.
@@ -621,7 +627,7 @@ process.stdout.write([
   ),
   hookFileCommand,
   // The directories come last in PATH, so they are used only where PATH has no node, as in cron or launchd
-  noHook
+  noHook || dryRun
     ? ""
     : withOverrides(
         ["EMBERCLINE_CONFIG_FILE", "EMBERCLINE_STATE_FILE"],
@@ -645,31 +651,45 @@ process.stdout.write([
 $VALIDATED
 EOF
 
-if [ -n "$COMMAND_LINK" ]; then
-  check_command_link
+if [ "$DRY_RUN" -eq 1 ]; then
+  # Holds the scripts only while this runs; nothing is placed in INSTALL_DIR
+  PREVIEW_DIR=""
+  trap '[ -z "$PREVIEW_DIR" ] || rm -rf "$PREVIEW_DIR"' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  if ! PREVIEW_DIR="$(mktemp -d "${TMPDIR:-/tmp}/embercline-dry-run.XXXXXX")"; then
+    echo "embercline-install: failed to create a temporary directory" >&2
+    exit 1
+  fi
+  STAGE_DIR="$PREVIEW_DIR"
+  STAGED_SUFFIX=""
+else
+  if [ -n "$COMMAND_LINK" ]; then
+    check_command_link
+  fi
+  (umask 077 && mkdir -p "$INSTALL_DIR")
+  STAGE_DIR="$INSTALL_DIR"
+  STAGED_SUFFIX=".$$.$INSTALL_RAND.tmp"
 fi
-
-(umask 077 && mkdir -p "$INSTALL_DIR")
-
-STAGED_SUFFIX="$$.$INSTALL_RAND.tmp"
 
 # Prints $1 and stops, leaving no temporary file
 abort_placement() {
   echo "embercline-install: $1" >&2
-  rm -f "$INSTALL_DIR/filter.mjs.$STAGED_SUFFIX"
-  rm -f "$INSTALL_DIR/embercline-hook.mjs.$STAGED_SUFFIX"
-  rm -f "$INSTALL_DIR/install.sh.$STAGED_SUFFIX"
-  rm -f "$INSTALL_DIR/install.sh.$STAGED_SUFFIX.marked"
+  rm -f "$STAGE_DIR/filter.mjs$STAGED_SUFFIX"
+  rm -f "$STAGE_DIR/embercline-hook.mjs$STAGED_SUFFIX"
+  rm -f "$STAGE_DIR/install.sh$STAGED_SUFFIX"
+  rm -f "$STAGE_DIR/install.sh$STAGED_SUFFIX.marked"
   exit 1
 }
 
-# Prepares the temporary file that replaces $INSTALL_DIR/$3
+# Places $3 in STAGE_DIR, for an install as the temporary file that replaces $INSTALL_DIR/$3
 stage_file() {
   mode_kind="$1"
   src_or_url="$2"
   name="$3"
   file_mode="$4"
-  tmp="$INSTALL_DIR/$name.$STAGED_SUFFIX"
+  tmp="$STAGE_DIR/$name$STAGED_SUFFIX"
   if [ "$mode_kind" = "copy" ]; then
     if ! (umask 077 && cp "$src_or_url" "$tmp"); then
       abort_placement "failed to copy $src_or_url"
@@ -700,19 +720,21 @@ stage_file() {
       abort_placement "not an embercline install script: $src_or_url"
     fi
     if ! mv "$tmp.marked" "$tmp"; then
-      abort_placement "failed to prepare $INSTALL_DIR/$name"
+      abort_placement "failed to prepare $STAGE_DIR/$name"
     fi
   fi
   if ! chmod "$file_mode" "$tmp"; then
-    abort_placement "failed to set the mode of $INSTALL_DIR/$name"
+    abort_placement "failed to set the mode of $STAGE_DIR/$name"
   fi
 }
 
 SCRIPT_DIR="$(script_dir)"
-if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/filter.mjs" ] && [ -f "$SCRIPT_DIR/embercline-hook.mjs" ] && [ -f "$SCRIPT_DIR/install.sh" ]; then
+if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/filter.mjs" ] && [ -f "$SCRIPT_DIR/embercline-hook.mjs" ] && { [ "$DRY_RUN" -eq 1 ] || [ -f "$SCRIPT_DIR/install.sh" ]; }; then
   stage_file copy "$SCRIPT_DIR/filter.mjs" filter.mjs 600
   stage_file copy "$SCRIPT_DIR/embercline-hook.mjs" embercline-hook.mjs 755
-  stage_file copy "$SCRIPT_DIR/install.sh" install.sh 755
+  if [ "$DRY_RUN" -eq 0 ]; then
+    stage_file copy "$SCRIPT_DIR/install.sh" install.sh 755
+  fi
 else
   if ! command -v curl >/dev/null 2>&1; then
     echo "embercline-install: curl is required to download client files from $RAW_BASE" >&2
@@ -720,12 +742,20 @@ else
   fi
   stage_file curl "$RAW_BASE/filter.mjs" filter.mjs 600
   stage_file curl "$RAW_BASE/embercline-hook.mjs" embercline-hook.mjs 755
-  stage_file curl "$INSTALLER_URL" install.sh 755
+  if [ "$DRY_RUN" -eq 0 ]; then
+    stage_file curl "$INSTALLER_URL" install.sh 755
+  fi
+fi
+
+if [ "$DRY_RUN" -eq 1 ]; then
+  node "$STAGE_DIR/embercline-hook.mjs" --dry-run --url "$URL"
+  echo "embercline-install: this is a preview from the last 60 minutes of local agy records; no files were installed and no observations were sent. After installation, only responses from after the Stop hook is registered are sent automatically" >&2
+  exit 0
 fi
 
 # Replaces the installed files only after all three are ready
 for name in filter.mjs embercline-hook.mjs install.sh; do
-  if ! mv "$INSTALL_DIR/$name.$STAGED_SUFFIX" "$INSTALL_DIR/$name"; then
+  if ! mv "$INSTALL_DIR/$name$STAGED_SUFFIX" "$INSTALL_DIR/$name"; then
     abort_placement "failed to replace $INSTALL_DIR/$name"
   fi
 done
@@ -817,15 +847,11 @@ function registerHook() {
 async function main() {
   fs.mkdirSync(path.dirname(configFile), { recursive: true, mode: 0o700 });
   writeJsonAtomic(configFile, { url: normalizedUrl }, 0o600);
-  const { hasStopHook, prepareStateFile, removeInvalidRecordStatus } = await import(
-    pathToFileURL(hookScript).href
-  );
+  const { hasStopHook, prepareStateFile } = await import(pathToFileURL(hookScript).href);
   // Done before the registration, so that no turn that ends in between sends earlier responses
   const resuming = !noHook && !hasStopHook(openHooksToRegister().hooks);
   let stateResult;
-  let removedRecordStatus;
   try {
-    removedRecordStatus = removeInvalidRecordStatus(stateFile);
     stateResult = prepareStateFile(stateFile, resuming);
   } catch (err) {
     process.stderr.write(`embercline-install: could not prepare the state directory: ${err.message}\n`);
@@ -833,14 +859,13 @@ async function main() {
     process.exit(1);
   }
   const linkedFile = noHook ? "" : registerHook();
-  process.stdout.write(`${stateResult}\n${removedRecordStatus ?? ""}\n${linkedFile}\n`);
+  process.stdout.write(`${stateResult}\n${linkedFile}\n`);
 }
 main();
 ')"
 
 {
   IFS= read -r STATE_RESULT
-  IFS= read -r REMOVED_RECORD_STATUS || true
   IFS= read -r LINKED_HOOKS_FILE || true
 } <<EOF
 $PREPARED
@@ -871,9 +896,6 @@ echo "embercline-install: configured endpoint in $CONFIG_FILE"
 if [ "$STATE_RESULT" = "recreated" ]; then
   printf '%s\n' "embercline-install: recreated state file $STATE_FILE because its contents were not valid; responses from before this install are not sent"
 fi
-if [ -n "$REMOVED_RECORD_STATUS" ]; then
-  printf '%s\n' "embercline-install: removed $REMOVED_RECORD_STATUS because its contents were not valid"
-fi
 if [ "$NO_HOOK" -eq 1 ]; then
   if [ "$HOOK_RESULT" = "removed" ]; then
     printf '%s\n' "embercline-install: removed Stop hook from $HOOKS_NAME (--no-hook)"
@@ -881,7 +903,7 @@ if [ "$NO_HOOK" -eq 1 ]; then
     echo "embercline-install: skipped Stop hook registration (--no-hook)"
   fi
   echo "embercline-install: observations are not sent automatically without the Stop hook"
-  printf '%s\n' "embercline-install: to print the observations that would be sent, without sending them: $PREVIEW_CMD"
+  printf '%s\n' "embercline-install: to print the unsent observations from responses after the installation time in state.json, without sending them: $PREVIEW_CMD"
   printf '%s\n' "embercline-install: to register the Stop hook and start sending: $REGISTER_CMD"
   printf '%s\n' "embercline-install: to check local status: $STATUS_CMD"
   printf '%s\n' "embercline-install: to uninstall: $UNINSTALL_CMD"

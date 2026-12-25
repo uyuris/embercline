@@ -35,8 +35,6 @@ Web 画面は、導入しなくても閲覧できます。CLI を導入すると
 3. `~/.config/embercline/config.json`（`EMBERCLINE_CONFIG_FILE`、権限 `0600`）— 接続先 URL 設定
 4. `~/.gemini/config/hooks.json`（`AGY_HOOKS_FILE`）— `agy` のターンが終わるたびに CLI をバックグラウンドで実行する `Stop` フック `hooks.embercline` を登録します。ほかのフックは保持します。`--no-hook` を付けると登録しません。詳細は[登録するフックのコマンド](docs/cli.ja.md#登録するフックのコマンド)に記載しています。
 5. `~/.local/state/embercline/state.json`（`EMBERCLINE_STATE_FILE`、権限 `0600`）— 導入時刻・会話別カーソル・ローカル設定ハッシュ・最後の送信結果を保存します。導入時刻より前の応答は送信されません。`Stop` フックを新しく登録すると、導入時刻はその時刻に変わります。
-6. `~/.local/state/embercline/record-status.json`（`state.json` と同じディレクトリ、権限 `0600`）— 最後に実行した `--record` の送信結果です。`--record` を使ったときに書き込まれます。モデル名・経過秒・トークン数・ヒット判定は含みません。
-7. `~/.local/state/embercline/record-conversations.json`（`state.json` と同じディレクトリ、権限 `0600`）— 会話ごとの前回の応答の記録です。`--record` を使ったときに書き込まれます。会話名の SHA-256・リクエストの開始時刻・モデル名・総入力トークン数を含みます。60 分を過ぎた記録は、次の書き込みのときに削除されます。
 
 書き込み先を変えるときは、かっこ内の環境変数に絶対パスを指定します。`/` で始まらない値を指定すると、`install.sh` は何も書き換えずに終了します。
 
@@ -49,7 +47,7 @@ macOS・Linux などの POSIX 環境と Node.js 22 以上が必要です。Windo
 **リリースタグを取得し、コードを確認してから導入する:**
 
 ```sh
-git clone --branch v0.2.0 --depth 1 https://github.com/uyuris/embercline.git
+git clone --branch v0.3.0 --depth 1 https://github.com/uyuris/embercline.git
 cd embercline
 sh client/install.sh --url "https://embercline.uyuris.dev"
 ```
@@ -62,25 +60,15 @@ sh client/install.sh --url "https://embercline.uyuris.dev"
 curl -fsSL "https://embercline.uyuris.dev/install.sh" | sh -s -- --url "https://embercline.uyuris.dev"
 ```
 
-**自動送信を有効にする前に、送信内容を確認する:**
-
-1. `Stop` フックを登録せずに導入します。
+**導入せずに、送信内容を表示する:**
 
 ```sh
-curl -fsSL "https://embercline.uyuris.dev/install.sh" | sh -s -- --url "https://embercline.uyuris.dev" --no-hook
+curl -fsSL "https://embercline.uyuris.dev/install.sh" | sh -s -- --url "https://embercline.uyuris.dev" --dry-run
 ```
 
-2. `agy` で何ターンか実行してから、送信予定のリクエスト本文を表示します。通信もファイルへの書き込みも行いません。出力の内容は[送信内容の事前表示](docs/cli.ja.md#送信内容の事前表示)に記載しています。
+手元の直近 60 分の `agy` の記録から作られるリクエスト本文を表示します。ファイルの導入も、観測の送信も行いません。スクリプトは一時ディレクトリに置かれ、コマンドの終了時に削除されます。送信する観測が無いときは、`batches` が `[]` になります。出力の内容は[送信内容の事前表示](docs/cli.ja.md#送信内容の事前表示)に記載しています。
 
-```sh
-embercline --dry-run
-```
-
-3. `Stop` フックを登録します。
-
-```sh
-sh ~/.local/share/embercline/install.sh --url "https://embercline.uyuris.dev"
-```
+導入した後に自動で送信されるのは、`Stop` フックを登録した後の応答だけです。
 
 導入が完了すると、送信先 URL、送信する項目と送信しない項目、アンインストールと送信状況の確認に使うコマンドが表示されます。
 
@@ -115,7 +103,7 @@ sh ~/.local/share/embercline/install.sh --uninstall
 ## ドキュメント
 
 - [CLI の詳細](docs/cli.ja.md) — 登録するフック、送信しない応答、送信状況と事前表示の出力、更新
-- [ハーネスと HTTP API](docs/harnesses-and-api.ja.md) — スクリプトからの集計 JSON の取得と、CLI から `agy` のログを読めない環境からの送信
+- [ハーネスと HTTP API](docs/harnesses-and-api.ja.md) — スクリプトからの集計 JSON の取得と、`agy` と CLI の環境が分かれているときの送信
 - [セルフホストとローカル開発](docs/self-hosting.ja.md)
 
 ## Issues と Pull Requests
